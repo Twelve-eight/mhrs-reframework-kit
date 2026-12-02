@@ -1,0 +1,33 @@
+{
+  "name": "mhrs-reframework-kit",
+  "version": "1.0.0",
+  "description": "Clean-room REFramework Lua runtime framework, zero-dependency Lua 5.3 AST hook auditor, and RE Engine modding engineering handbooks for Monster Hunter Rise: Sunbreak independent custom content mods",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "exports": {
+    "./tools/audit-lua-hooks": "./tools/audit-lua-hooks.mjs",
+    "./tools/lua53-ast": "./tools/lua53-ast.mjs"
+  },
+  "scripts": {
+    "test": "node tests/run-all.mjs",
+    "audit:lua": "node tools/audit-lua-hooks.mjs lua/"
+  },
+  "keywords": [
+    "monster-hunter-rise",
+    "sunbreak",
+    "mhrs",
+    "reframework",
+    "re-engine",
+    "lua",
+    "ast-auditor",
+    "modding",
+    "clean-room"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Twelve-eight/mhrs-reframework-kit.git"
+  }
+}

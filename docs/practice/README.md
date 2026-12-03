@@ -1,6 +1,8 @@
 # RE Engine 模组工程实践手册（`docs/practice/`）
 
-本目录收录面向 **Monster Hunter Rise: Sunbreak (RE Engine)** 独立自制内容模组的 9 篇脱敏通用工程实践手册，涵盖失败模式速查、证据纪律、战斗还原与可达性门禁、动作重定向与姿态契约、独立地图槽位共存、第三方模组兼容，以及 REFramework 跨局托管对象生命周期与 Stage 渲染拓扑。
+本目录收录面向 **Monster Hunter Rise: Sunbreak (RE Engine)** 独立自制内容模组的 10 篇脱敏通用工程实践手册（`08`–`17`），涵盖失败模式速查、证据纪律、战斗还原与可达性门禁、动作重定向与姿态契约、独立地图槽位共存、第三方模组兼容、REFramework 跨局托管对象生命周期与 Stage 渲染拓扑，以及存档越界守卫反汇编与容量边界证据。
+
+> **文档范围说明（Scope Note）**：手册 `08`–`16` 正文中提及的部分历史离线脚本名或方案文件名属于外部离线资产制作流程，**不包含在本运行期专用仓库内**；离线二进制格式解析与资产转换工具链位于配套姐妹仓库 [`Twelve-eight/rise-to-gu`](https://github.com/Twelve-eight/rise-to-gu)。
 
 ## 手册索引
 
@@ -15,6 +17,7 @@
 | [14-third-party-mod-compat.md](14-third-party-mod-compat.md) | 第三方独立怪物/地图/C++ 插件六大冲突面排查、GC `0xC0000005` 崩溃定位与隔离回滚规范 |
 | [15-multi-slot-stages-and-variant-isolation.md](15-multi-slot-stages-and-variant-isolation.md) | 多槽位场地共存（`m60..m70`）、TEX/子场景加载防卡死禁区、变体零 `common/` 私有化隔离与 Stage 规范 |
 | [16-reframework-lifetime-and-stage-v4-rendering.md](16-reframework-lifetime-and-stage-v4-rendering.md) | REFramework `Sdk.cpp` 跨局托管生命周期（`:add_ref_permanent()` 与单实例 `via.Prefab` 复用）、Stage 光照/MRL Alpha 分类、Track-B 导航对齐与玩家异常 ABI 真相 |
+| [17-save-guard-evidence.md](17-save-guard-evidence.md) | 存档数组与运行期数组边界、6 个 `System.Void` 写者反汇编 RVA 证据、刻意豁免方法依据与 `_G.GU_SB_INDEX_GUARD` 硬耦合契约 |
 
 ## 证据分级口径
 

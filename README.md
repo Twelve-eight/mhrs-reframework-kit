@@ -12,7 +12,7 @@
 
 | Repository / 仓库 | Layer / 职责层级 | Core Contents / 核心内容 |
 |---|---|---|
-| **`Twelve-eight/mhrs-reframework-kit`** *(this repo)* | **Runtime Layer + Static Lua AST Auditor + Engineering Handbooks** | 17 份生产级 REFramework Lua 运行时脚本（独立槽位注入、存档越界保护、多槽位舞台路由与 Track-B 导航对齐、跨局托管对象生命周期管理、战斗机制控制器）、零依赖 Lua 5.3 AST 钩子审计器（`tools/audit-lua-hooks.mjs` + `tools/lua53-ast.mjs`）、9 篇脱敏 RE Engine 工程实践手册 |
+| **`Twelve-eight/mhrs-reframework-kit`** *(this repo)* | **Runtime Layer + Static Lua AST Auditor + Engineering Handbooks** | 17 份生产级 REFramework Lua 运行时脚本（独立槽位注入、存档越界保护与硬耦合握手、多槽位舞台路由与 Track-B 导航对齐、跨局托管对象生命周期管理、战斗机制控制器）、零依赖 Lua 5.3 AST 钩子审计器（`tools/audit-lua-hooks.mjs` + `tools/lua53-ast.mjs`）、10 篇脱敏 RE Engine 工程实践手册 |
 | [`Twelve-eight/rise-to-gu`](https://github.com/Twelve-eight/rise-to-gu) | **Offline Binary Format, Conversion & 6D Asset Audit Layer** | `.mcol.13020` / `.ainvm.14` / `.mesh` / `.tex.28` / `.mdf2` / `.motlist.528` / `CLIP` / `.rcol` / `RSZ` / `.chain.48` 离线二进制解析、构建与 6 维离线资产审计工具链 |
 
 ---
@@ -27,7 +27,7 @@ mhrs-reframework-kit/
 │   └── audit-lua-hooks.mjs      # Static 5-rule REFramework Lua hook & lifetime auditor
 ├── tests/
 │   └── run-all.mjs              # Unified offline test suite (AST selftest + 17 Lua audit + compliance)
-└── docs/practice/               # 9 sanitized RE Engine engineering handbooks + index
+└── docs/practice/               # 10 sanitized RE Engine engineering handbooks (08–17) + index
 ```
 
 ---
@@ -40,8 +40,8 @@ mhrs-reframework-kit/
 
 | Script | Responsibility / 核心职责 | Safety Guarantee / 安全承诺 |
 |---|---|---|
-| [`lua/gu_sb_index_guard.lua`](lua/gu_sb_index_guard.lua) | **Fail-Closed Save Guard (`EnemyTypeIndex >= 116`)** — 显式签名拦截 `HunterRecordManager` 与 `GuiMonsterList` 全部越界写操作，绝不扩张存档数组 | 默认启用主动防护（`dry_run = false`）；`design_cap = 116` 静态前置拦截 + 运行期实时数组长度复核；任何索引解析异常均 fail-closed 跳过 |
-| [`lua/gu_newem_inject.lua`](lua/gu_newem_inject.lua) | **Independent Custom Entity Slot Injector (`116..127`)** — 读取 `entities.json` 运行期注入 `EnemyConvertIndex`、位置/键值数组、运行时 `.user`、弹壳字典、多语言名称与图标钩子，零覆写原版怪物 | 默认 `CONFIG.enabled = false`、`dry_run = true`（需配置开启）；`grow_gui_display_lists = false` 防公会名片越界；主线程预热 `:add_ref_permanent()` 托管名称，按局配对卸载 Prefab |
+| [`lua/gu_sb_index_guard.lua`](lua/gu_sb_index_guard.lua) | **Fail-Closed Save Guard (`EnemyTypeIndex >= 116`)** — 显式签名拦截 `HunterRecordManager` 与 `GuiMonsterList` 全部 6 个无界存档写者，绝不扩张存档数组（证据见 [`docs/practice/17-save-guard-evidence.md`](docs/practice/17-save-guard-evidence.md)） | 默认启用主动防护（`dry_run = false`）并导出 `_G.GU_SB_INDEX_GUARD`；任何无法解析的索引或 `idx >= 116` 强制 fail-closed 拦截（当 `stores` 暂无法解析实时长度时允许原版 `idx < 116` 放行）；挂钩未全就绪时在 UI 列出未解析目标并告警禁止主存档保存 |
+| [`lua/gu_newem_inject.lua`](lua/gu_newem_inject.lua) | **Independent Custom Entity Slot Injector (`116..127`)** — 读取并校验 `entities.json`（硬上限 `<= 12` 实体），运行期注入 `EnemyConvertIndex`、位置/键值数组、运行时 `.user`、弹壳字典、多语言名称与图标钩子，零文件覆写（运行期内存扩展，退局/脚本重载自动复原） | 默认 `CONFIG.enabled = false`、`dry_run = true`；实装模式硬校验 `_G.GU_SB_INDEX_GUARD.active == true`（兼容 `autorun/` 加载顺序并支持启动宽限等待，缺失/禁用/`dry_run`/`gave_up` 时 fail-closed 拒执）；`entities.json` 解析异常或超限时强制降级关闭；`grow_gui_display_lists = false` 防公会名片越界；主线程预热 `:add_ref_permanent()` 托管名称，按局配对卸载 Prefab |
 | [`lua/gu_newem_seq_filter.lua`](lua/gu_newem_seq_filter.lua) | **Sequence Filter Bridge** — 在 `EnemySequenceController::setupFilterBit_Game` 中按 `entities.json` 仅将已声明自定义 `EmTypes` 映射至源过滤 ID | 运行期动态发现参数位置，兼容 REFramework sol userdata 容器；原版怪物与其他第三方模组零触碰 |
 | [`lua/gu_stage_patch.lua`](lua/gu_stage_patch.lua) | **Multi-Slot Stage Router & Track-B Nav Aligner** — 在 `QuestMapManager.jump` 中按任务号定向切换 `m60..m70` 舞台文件夹、热切独立小地图，并在 `EnemyManager.instantiateMapUserData` 对齐 Track-B 导航点 | 无配置或 `enabled ~= true` 时完全静默；跨局仅缓存 `ORIG_FOLDER_NAMES` 字符串而非易失 `via.Folder` 指针；退局与 `on_script_reset` 自动无损复原原版快照 |
 | [`lua/gu_arena_camp_spiribird.lua`](lua/gu_arena_camp_spiribird.lua) | **Cross-Quest Safe Camp Rainbow Spiribird** — 为单区自定义竞技场任务在锁定的初始营地坐标前按需补刷 1 只原生虹色鬼火鸟（`ec009_08.pfb`） | 三重幂等防重刷（原生场景扫描 + 猎人属性上限检测 + 双区高崖高度守卫）；全会话复用单一永久 `via.Prefab`，`on_script_reset` 对称释放 |
@@ -72,7 +72,7 @@ mhrs-reframework-kit/
 
 ## Static Lua 5.3 AST Auditor (`tools/audit-lua-hooks.mjs`) / 静态钩子审计器
 
-基于随仓内置的纯 ESM 零依赖 Lua 5.3 解析器 [`tools/lua53-ast.mjs`](tools/lua53-ast.mjs)，[`tools/audit-lua-hooks.mjs`](tools/audit-lua-hooks.mjs) 通过词法作用域、常量折叠、钩子包装器不动点发现与文件内调用图可达性分析，静态拦截 5 类 REFramework 静默失效与跨局崩溃反模式：
+基于随仓内置的纯 ESM 零依赖 Lua 5.3 语法级解析器 [`tools/lua53-ast.mjs`](tools/lua53-ast.mjs)（负责词法与语法树构建，不做 `goto`/`break`/label/vararg 语义校验），[`tools/audit-lua-hooks.mjs`](tools/audit-lua-hooks.mjs) 通过词法作用域、SDK 别名与方括号下标追踪（如 `local s = sdk; local h = s["hook"]`）、常量折叠、钩子包装器不动点发现、文件内调用图可达性分析，以及空目录/零文件输入 fail-closed 非零退出门禁，静态拦截 5 类 REFramework 静默失效与跨局崩溃反模式：
 
 1. **`SDK_HOOK_RETVAL_CHECK`**：`sdk.hook(...)` 成功时返回 `nil`，禁止出现在任何消费返回值的表达式位置或 `hook_ok(...)` 中；
 2. **`SINGLE_OVERLOAD_MAKE_QUEST_LIST`**：禁止对双重载方法 `makeQuestList_Normal` 调用单查找 `get_method(...)`（应遍历 `get_methods()`）；
@@ -84,16 +84,23 @@ mhrs-reframework-kit/
 
 ## Quick Start & Verification / 快速上手与离线验证
 
+### Deployment Order (Mandatory for Live Custom Entities) / 运行期部署硬前置
+1. **Step 1 — 必须先部署并启用 [`lua/gu_sb_index_guard.lua`](lua/gu_sb_index_guard.lua)（保持默认 `dry_run = false`）**：在 `reframework/autorun/` 中务必先行放入 `gu_sb_index_guard.lua` 并确认其在 UI 中显示全部 6 个写者就绪（`active=true`）。[`lua/gu_newem_inject.lua`](lua/gu_newem_inject.lua) 在实装模式（`enabled = true, dry_run = false`）下会在运行期强制核验 `_G.GU_SB_INDEX_GUARD.active == true`；若未部署、被禁用、处于 `dry_run` 或 `gave_up`，实装注入与实装钩子将 fail-closed 拒绝执行（`dry_run = true` 仍可用于只读巡检）。
+2. **Step 2 — 再按需部署其余运行时脚本与内容包配置**：将配套内容包的 `entities.json`（上限 `12` 个自定义实体，对应 `EnemyTypeIndex 116..127`）与 `inject_config.json` 放入 `reframework/data/gu_newem/`，并在备份测试存档上启动游戏。
+3. **Maintenance Note — 会话日志清理**：各脚本会在 `reframework/data/<script>/` 下按会话生成 `log_<session>.json`；长期运行后文件会逐步累积，可随时按需清理旧日志，不影响配置与存档。
+
+### Offline Verification / 离线测试与静态审计
+
 Requires **Node.js 18+** (`npm install` is **not** required — zero external npm dependencies).
 
 ```bash
-# Run the full offline test suite (AST selftest + 17 Lua scripts + positive-control compliance + link check)
+# Run the full offline test suite (AST selftest + 17 Lua scripts + guard-coupling + compliance + link check)
 npm test
 
 # Audit all 17 bundled production Lua scripts directly
 npm run audit:lua
 
-# Audit your own REFramework autorun directory
+# Audit your own REFramework autorun directory (exits non-zero on empty dir or any issue)
 node tools/audit-lua-hooks.mjs <game-dir>/reframework/autorun
 ```
 
@@ -109,23 +116,23 @@ node tools/audit-lua-hooks.mjs <game-dir>/reframework/autorun
    - `gu_newem_inject.lua` 默认内置示例条目（`769 = em001_03`）携带 `shell_types_extra = { 2 }`（对应零售 `Em001_07ShellManager`），`entities.json` 亦支持按实体声明 `shell_types_extra`（如 `5` 对应 `Em002_07ShellManager`）；
    - `gu_deviant_gimmicks.lua` 同时监听 `snow.enemy.Em001_00_CreateEmShell000Track` 与 `snow.enemy.Em001_07_CreateEmShell035Track`，并对 `Em%03d_00ShellManager` 执行 `EmSpecies`（`3/4 -> 0`）运行时桥接，原因是零售 `EnemyShellManagerBase<T>.ShellPacking` 仅预置物种槽 `0/1/2/5/7/8`。
 3. **x64 Raw Field / Array Offsets**：`gu_newem_inject.lua`、`gu_deviant_ex_arena_quests.lua` 与 `gu_deviant_quests.lua` 在写入原始值数组与 `BossSetParam` 坐标/朝向时依赖 RE Engine x64 内存偏移（托管数组数据起始 `+0x20`、`BossSetParam` `+0x20..+0x28` / `+0x30..+0x3c`）。
-4. **Save Capacity Cap (`EnemyTypeIndex >= 116`)**：零售 `HunterRecordManager` 存档数组上限 `120`、`GuiMonsterList` 照片数组与 `EnemyTypeIndex.TotalNum` 上限 `116`。`gu_sb_index_guard.lua` 在 `idx >= 116` 强制 fail-closed 拦写且 `gu_newem_inject.lua` 默认关闭 `grow_gui_display_lists`；仍强烈建议在备份测试存档上游玩自定义实体。
+4. **Save Capacity Cap (`EnemyTypeIndex >= 116`)**：零售 `HunterRecordManager` 物理存档数组上限 `120`、`BitSetFlag` 为 `128` 位、`GuiMonsterList` 照片数组与 `EnemyTypeIndex.TotalNum` 上限 `116`（完整字段与反汇编证据见 [`docs/practice/17-save-guard-evidence.md`](docs/practice/17-save-guard-evidence.md)）。`gu_sb_index_guard.lua` 在无法解析索引或 `idx >= 116` 时强制 fail-closed 拦写（当 `stores` 暂无法解析实时长度时允许原版 `idx < 116` 放行），`gu_newem_inject.lua` 实装模式强制耦合 `_G.GU_SB_INDEX_GUARD.active == true`、硬上限 `<= 12` 自定义实体（`116..127`）并默认关闭 `grow_gui_display_lists`；仍强烈建议在备份测试存档上游玩自定义实体。
 5. **Coexistence with Native C++ Plugins**：`gu_newem_inject.lua` 针对 `RiseQuestLoader.dll` 对 `getBossEnemyIconFrame` 的原生 MinHook 跳板做了兼容处理（保留 `ICON_PASSTHROUGH_EMTYPES = { [1031] = true }` 并同步挂接未被跳板的 `getEnemyIconFrame` 与 `getEnemyIconState`）。
 
 ### Evidence Boundary / `[C]` 与 `[U]` 诚实边界
 - **`[C]` Confirmed（本仓库可直接复跑核实）**：
-  - `tools/audit-lua-hooks.mjs --selftest` 全 56/56 对抗用例在内置零依赖 `lua53-ast` 引擎下通过；
-  - `lua/` 全部 17 份生产 Lua 脚本经 `tools/audit-lua-hooks.mjs` 审查为 `0 issues`；
-  - 全仓库经阳性对照合规扫描确认 `0` 隐私路径、`0` 个人账号 ID、`0` 零售资产、`0` copyleft 代码与 `0` 失效本地 Markdown 链接。
+  - `tools/audit-lua-hooks.mjs --selftest` 全量内置对抗用例（**76/76**，覆盖非法转义、SDK 别名/方括号下标/词法遮蔽、死分支与调用图可达性）在内置零依赖 `lua53-ast` 引擎下通过，且 CLI 对空目录/零文件或缺失路径 fail-closed 返回退出码 `2`；
+  - `lua/` 全部 17 份生产 Lua 脚本经 `tools/audit-lua-hooks.mjs` 审查为 `0 issues`，且静态验证 `gu_sb_index_guard.lua` 导出 `_G.GU_SB_INDEX_GUARD`、`gu_newem_inject.lua` 校验 `_G.GU_SB_INDEX_GUARD`；
+  - 全仓库经阳性对照合规扫描确认 0 命中：覆盖结构化本机磁盘路径（Windows 盘符 / POSIX 用户主目录）、Steam `userdata/<id>` 路径、私有工作区引用、copyleft 协议标识、Steam DLL 引用、通用密钥/令牌模式（`SECRET_OR_TOKEN_PATTERN`）、二进制资产魔数/扩展名，以及 `0` 失效本地 Markdown 链接。
 - **`[U]` Unverified in Standalone Repo（本仓库独立运行不包含）**：
-  - 本仓库**不含任何零售游戏文件、自定义 `.pak`/`.mesh`/`.motlist`/`.user.2` 资产或 `entities.json` 资产包**，因此单独复制本仓库脚本进入游戏不会直接生成完整自定义怪物或场地；
+  - 本仓库**不含任何零售游戏文件、自定义 `.pak`/`.mesh`/`.motlist`/`.user.2` 资产或 `entities.json` 资产包**，因此单独复制本仓库脚本进入游戏不会直接生成完整自定义怪物或场地；手册中引用的 TDB v71 偏移与 x64 反汇编 RVA（见 [`docs/practice/17-save-guard-evidence.md`](docs/practice/17-save-guard-evidence.md)）在本无资产公开仓内亦按 `[U]` 标注；
   - 任何自定义内容包的最终游戏内稳定性与视觉体验，仍需按 [`docs/practice/16-reframework-lifetime-and-stage-v4-rendering.md`](docs/practice/16-reframework-lifetime-and-stage-v4-rendering.md) 完成实机三件套验收（多视角视觉核查、营地至主场地走通、同进程多局连开守恒）。
 
 ---
 
 ## Engineering Handbooks (`docs/practice/`) / 脱敏工程实践手册
 
-完整目录见 [`docs/practice/README.md`](docs/practice/README.md)，收录 9 篇经脱敏处理的通用 RE Engine 模组工程手册（`08`–`16`），覆盖 46 条活跃失败模式、证据分级纪律、L1–L4 战斗还原口径、骨骼重定向与追踪架构、零覆写独立地图槽位、第三方模组兼容与 REFramework `Sdk.cpp` 跨局生命周期契约。
+完整目录见 [`docs/practice/README.md`](docs/practice/README.md)，收录 10 篇经脱敏处理的通用 RE Engine 模组工程手册（`08`–`17`），覆盖 46 条活跃失败模式、证据分级纪律、L1–L4 战斗还原口径、骨骼重定向与追踪架构、零覆写独立地图槽位、第三方模组兼容、REFramework `Sdk.cpp` 跨局生命周期契约，以及存档越界守卫反汇编与容量边界证据。
 
 ---
 

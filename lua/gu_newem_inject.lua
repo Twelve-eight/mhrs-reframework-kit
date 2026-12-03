@@ -39,10 +39,12 @@ Holder routes (resolve_holder, logged per row as "route=..."):
             as found (route logged); a live run refuses to write it unless CONFIG.allow_fallback_write.
 
 Safety: CONFIG.enabled = false by default (script only logs "disabled"). CONFIG.dry_run = true logs
-what would change and writes nothing. Every engine call is in pcall; each step logs; each step is
-idempotent (ContainsKey / new key already present -> skip). No hooks at load (probe v3.3
-lesson: gu_newem_probe.lua:829-831); work runs from re.on_frame once EnemyManager exists, and
-again from the UI button. Log: reframework/data/gu_newem_inject/log_<stamp>.json + log.info.
+what would change and writes nothing. Live mode (enabled = true, dry_run = false) enforces hard
+runtime coupling to gu_sb_index_guard.lua via _G.GU_SB_INDEX_GUARD.active == true and caps custom
+entities at <= 12 (EnemyTypeIndex 116..127). Every engine call is in pcall; each step logs; each step
+is idempotent (ContainsKey / new key already present -> skip). Heavy injection work is deferred from
+load time (historical offline probe finding) to re.on_frame once EnemyManager exists, and can be
+re-triggered from the UI button. Log: reframework/data/gu_newem_inject/log_<stamp>.json + log.info.
 ]]
 
 local TAG = "[gu_newem_inject]"
@@ -57,7 +59,7 @@ local CONFIG = {
     -- rows 19/21/22: load each entity's .user assets at runtime via sdk.create_userdata
     runtime_user = true,
     only_rows = nil,        -- nil = every TABLES row (live 07:32 config); bisect: a list of rows, {} = step 1 only
-    eti_arrays = true,      -- step 4: grow positional EnemyTypeIndex arrays (ETI_ARRAYS, kb rise-eti-sized-arrays.tsv)
+    eti_arrays = true,      -- step 4: grow positional EnemyTypeIndex arrays (ETI_ARRAYS; see docs/practice/17-save-guard-evidence.md)
     pouch = true,           -- step 5: grow the buddy item pouch's per-EnemyTypeIndex UInt32 counters (grow_pouch)
     -- OFF by default (2026-11-29 Guild Card OOB crash fix): growing snow.GuiEnemyDisplayList (116 -> 132)
     -- causes Guild Card pages 16-18 to index fixed-size vanilla 116-entry save/UI arrays at idx>=116,
@@ -84,24 +86,86 @@ do
     end
 end
 
--- New entities, in EnemyTypeIndex order (index = old_len + position - 1). Deployed as
+-- New entities, in EnemyTypeIndex order (index = old_len + position - 1), hard-capped at 12 custom
+-- entities (indices 116..127, strictly within the 128-bit BitSetFlag ceiling). Deployed as
 -- reframework/data/gu_newem/entities.json:
 -- [{ "emtype": 769, "index": 116, "src": "em001_00", "dst": "em001_03" }, ...]; emtype = (variant << 8) | species,
 -- absent from EmTypes; src = the vanilla slot whose rows are cloned.
--- Built-in fallback = live-verified 769 = em001_03.
-local ENTITIES = { { emtype = 769, index = 116, src = "em001_00", dst = "em001_03", shell_types_extra = { 2 } } }
+-- Built-in fallback = live-verified 769 = em001_03 (kept read-only if entities.json fails validation).
+local MAX_CUSTOM_ENTITIES = 12
+local BUILTIN_ENTITIES = {
+    { emtype = 769, index = 116, src = "em001_00", dst = "em001_03", shell_types_extra = { 2 } },
+}
 local ENTITIES_FROM = "built-in"
-local ext = json.load_file("gu_newem/entities.json")
-if type(ext) == "table" and #ext > 0 then ENTITIES, ENTITIES_FROM = ext, "data/gu_newem/entities.json" end
-for i, e in ipairs(ENTITIES) do
-    local ssp, sv = e.src:match("^em(%d%d%d)_(%d%d)$")
-    e.src_emtype = (tonumber(sv) << 8) | tonumber(ssp)
-    if e.index ~= CONFIG.old_len + i - 1 then error("entities.json: " .. e.dst .. " index " .. tostring(e.index) .. " != " .. (CONFIG.old_len + i - 1)) end
-    local sp, dv = e.dst:match("^em(%d%d%d)_(%d%d)$")
-    e.prefab_path = string.format("enemy/em%s/%s/prefab/%s.pfb", sp, dv, e.dst)
-    e.user_boss_init = string.format("enemy/em%s/%s/user_data/%s_boss_init_set_data.user", sp, dv, e.dst)
-    e.user_meat = string.format("enemy/em%s/%s/user_data/%s_meat_data.user", sp, dv, e.dst)
-    e.user_condition = string.format("enemy/em%s/%s/user_data/%s_condition_damage_data.user", sp, dv, e.dst)
+local ENTITIES_ERROR = nil
+
+local function validate_and_enrich_entities(list, source_label)
+    if type(list) ~= "table" or #list == 0 then
+        return nil, source_label .. " must be a non-empty array"
+    end
+    if #list > MAX_CUSTOM_ENTITIES then
+        return nil, string.format("%s defines %d entities, exceeding hard cap %d (EnemyTypeIndex 116..127)",
+            source_label, #list, MAX_CUSTOM_ENTITIES)
+    end
+    local out = {}
+    for i, raw_e in ipairs(list) do
+        if type(raw_e) ~= "table" then
+            return nil, string.format("%s[%d] is not a table", source_label, i)
+        end
+        if type(raw_e.emtype) ~= "number" or raw_e.emtype <= 0 or math.floor(raw_e.emtype) ~= raw_e.emtype then
+            return nil, string.format("%s[%d] has invalid emtype: %s", source_label, i, tostring(raw_e.emtype))
+        end
+        local expected_idx = CONFIG.old_len + i - 1
+        if raw_e.index ~= expected_idx then
+            return nil, string.format("%s[%d] (%s) index %s != expected %d",
+                source_label, i, tostring(raw_e.dst), tostring(raw_e.index), expected_idx)
+        end
+        if type(raw_e.src) ~= "string" or type(raw_e.dst) ~= "string" then
+            return nil, string.format("%s[%d] missing string src/dst", source_label, i)
+        end
+        local ssp, sv = raw_e.src:match("^em(%d%d%d)_(%d%d)$")
+        local sp, dv = raw_e.dst:match("^em(%d%d%d)_(%d%d)$")
+        if not ssp or not sv or not sp or not dv then
+            return nil, string.format("%s[%d] malformed src=%q or dst=%q (expected emNNN_NN)",
+                source_label, i, tostring(raw_e.src), tostring(raw_e.dst))
+        end
+        local e = {}
+        for k, v in pairs(raw_e) do e[k] = v end
+        e.src_emtype = (tonumber(sv) << 8) | tonumber(ssp)
+        e.prefab_path = string.format("enemy/em%s/%s/prefab/%s.pfb", sp, dv, e.dst)
+        e.user_boss_init = string.format("enemy/em%s/%s/user_data/%s_boss_init_set_data.user", sp, dv, e.dst)
+        e.user_meat = string.format("enemy/em%s/%s/user_data/%s_meat_data.user", sp, dv, e.dst)
+        e.user_condition = string.format("enemy/em%s/%s/user_data/%s_condition_damage_data.user", sp, dv, e.dst)
+        out[i] = e
+    end
+    return out, nil
+end
+
+local ENTITIES = nil
+do
+    local builtin_ok, builtin_err = validate_and_enrich_entities(BUILTIN_ENTITIES, "built-in")
+    ENTITIES = builtin_ok or {}
+    if builtin_ok == nil then
+        ENTITIES_ERROR = "built-in fallback invalid: " .. tostring(builtin_err)
+        CONFIG.enabled = false
+    else
+        local ok_ent, ext = pcall(function() return json.load_file("gu_newem/entities.json") end)
+        if not ok_ent then
+            ENTITIES_ERROR = "failed to load/parse gu_newem/entities.json: " .. tostring(ext)
+            ENTITIES_FROM = "built-in (read-only fallback after load error)"
+            CONFIG.enabled = false
+        elseif ext ~= nil then
+            local validated, verr = validate_and_enrich_entities(ext, "data/gu_newem/entities.json")
+            if validated ~= nil then
+                ENTITIES = validated
+                ENTITIES_FROM = "data/gu_newem/entities.json"
+            else
+                ENTITIES_ERROR = verr
+                ENTITIES_FROM = "built-in (read-only fallback after validation error)"
+                CONFIG.enabled = false
+            end
+        end
+    end
 end
 local NEW_LEN = CONFIG.old_len + #ENTITIES
 
@@ -133,8 +197,97 @@ local function flush_log()
         grow_gui_display_lists = CONFIG.grow_gui_display_lists,
         language = CONFIG.language,
         walk_budget = CONFIG.walk_budget,
+        entities_from = ENTITIES_FROM,
+        entities_count = #ENTITIES,
+        entities_error = ENTITIES_ERROR,
     }
     safe(function() return json.dump_file(OUT .. "log_" .. session .. ".json", LOG) end)
+end
+
+if ENTITIES_ERROR ~= nil then
+    logline("FAIL-CLOSED " .. ENTITIES_ERROR .. " (CONFIG.enabled forced false; built-in entry kept read-only)")
+    flush_log()
+end
+
+-- Hard save-guard coupling: live injection & live hooks refuse to run unless gu_sb_index_guard.lua
+-- has published _G.GU_SB_INDEX_GUARD.active == true. Handles REFramework autorun load order by
+-- waiting cleanly through a startup grace window (~180 frames) or while the guard is actively retrying.
+local GUARD_GRACE_FRAMES = 180
+local guard_wait_frames = 0
+local guard_state = {
+    status = "unchecked", -- "armed" | "waiting" | "refused" | "dry_run" | "disabled"
+    reason = nil,
+    refusal_logged = false,
+    wait_logged = false,
+}
+
+local function is_save_guard_armed()
+    local g = _G.GU_SB_INDEX_GUARD
+    return type(g) == "table" and g.active == true
+end
+
+local function evaluate_save_guard(advance_frame)
+    if ENTITIES_ERROR ~= nil then
+        guard_state.status = "refused"
+        guard_state.reason = "entities.json error: " .. tostring(ENTITIES_ERROR)
+        return false, guard_state.reason
+    end
+    if not CONFIG.enabled then
+        guard_state.status = "disabled"
+        guard_state.reason = nil
+        return false, "disabled"
+    end
+    if CONFIG.dry_run then
+        guard_state.status = "dry_run"
+        guard_state.reason = nil
+        return true, nil
+    end
+    if is_save_guard_armed() then
+        guard_state.status = "armed"
+        guard_state.reason = nil
+        guard_state.refusal_logged = false
+        return true, nil
+    end
+    local g = _G.GU_SB_INDEX_GUARD
+    if type(g) ~= "table" then
+        if advance_frame then guard_wait_frames = guard_wait_frames + 1 end
+        if guard_wait_frames <= GUARD_GRACE_FRAMES then
+            guard_state.status = "waiting"
+            guard_state.reason = string.format(
+                "waiting for gu_sb_index_guard.lua to load (%d/%d frames)",
+                guard_wait_frames, GUARD_GRACE_FRAMES)
+            return false, guard_state.reason
+        end
+        guard_state.status = "refused"
+        guard_state.reason = "REFUSED: _G.GU_SB_INDEX_GUARD missing after grace window (install gu_sb_index_guard.lua with dry_run=false first)"
+        return false, guard_state.reason
+    end
+    if g.enabled ~= true then
+        guard_state.status = "refused"
+        guard_state.reason = "REFUSED: gu_sb_index_guard.lua has enabled ~= true"
+        return false, guard_state.reason
+    end
+    if g.dry_run ~= false then
+        guard_state.status = "refused"
+        guard_state.reason = "REFUSED: gu_sb_index_guard.lua is in dry_run mode (set dry_run=false for live injection)"
+        return false, guard_state.reason
+    end
+    if g.gave_up == true then
+        guard_state.status = "refused"
+        guard_state.reason = string.format(
+            "REFUSED: gu_sb_index_guard.lua gave up (%s/%s hooked, missing=%s, hook_errors=%s)",
+            tostring(g.installed), tostring(g.total), tostring(g.missing), tostring(g.hook_errors))
+        return false, guard_state.reason
+    end
+    guard_state.status = "waiting"
+    guard_state.reason = string.format(
+        "waiting for gu_sb_index_guard.lua hooks (%s/%s hooked, missing=%s, hook_errors=%s)",
+        tostring(g.installed), tostring(g.total), tostring(g.missing), tostring(g.hook_errors))
+    return false, guard_state.reason
+end
+
+local function is_live_mutation_allowed()
+    return ENTITIES_ERROR == nil and CONFIG.enabled == true and CONFIG.dry_run == false and is_save_guard_armed()
 end
 
 local function type_name(td)
@@ -159,7 +312,7 @@ local function num(v)
     return nil
 end
 
--- copy of a sol container into a Lua table (length first, capped indexing: gu_newem_probe.lua:85-101)
+-- copy of a sol container into a Lua table (length first, capped indexing; historical offline probe finding)
 local function as_list(x)
     if x == nil then return {} end
     if type(x) == "table" then return x end
@@ -212,7 +365,7 @@ local function instance_fields(obj)
     return out
 end
 
--- shallow clone: sdk.create_instance(T, true):add_ref_permanent() (valor options_tab.lua:166) + copy of every
+-- shallow clone: sdk.create_instance(T, true):add_ref_permanent() + copy of every
 -- instance field up to System.Object. MemberwiseClone is not used: protected, no precedent [U].
 -- Nested object fields are shared with the source row (shallow), as intended by the edit list
 -- (clone rows point at em001_00's sub-objects).
@@ -280,7 +433,7 @@ end
 -- ---------------------------------------------------------------- step 1: EnemyConvertIndex
 -- Exact collection type (rszmhrise.json:2238564):
 local CONVERT_DICT_T = "System.Collections.Generic.Dictionary`2<snow.enemy.EnemyDef.EmTypes,snow.enemy.EnemyDef.EnemyTypeIndex>"
--- Holder resolution as in the probe's s0_dict (gu_newem_probe.lua:379-404): statics of
+-- Holder resolution (historical offline probe method): statics of
 -- EnemyDef/EnemyManager and instance fields of EnemyManager; the value's runtime type must equal CONVERT_DICT_T.
 local function find_convert_dict(mgr)
     for _, tn in ipairs({ "snow.enemy.EnemyDef", "snow.enemy.EnemyManager" }) do
@@ -315,7 +468,7 @@ local function step1_one(mgr, dict, e)
         logline("  DRY would Add(" .. e.emtype .. ", " .. e.index .. ")")
         return true
     end
-    -- Dictionary`2.Add(TKey, TValue); fallback indexer set_Item(TKey, TValue) (valor options_tab.lua:160)
+    -- Dictionary`2.Add(TKey, TValue); fallback indexer set_Item(TKey, TValue)
     local ok, err = pcall(function() dict:call("Add", e.emtype, e.index) end)
     local how = "Add"
     if not ok then
@@ -597,7 +750,7 @@ local function elements(coll)
     return out
 end
 
--- managed array element set: arr[i] = v (valor options_tab.lua:206), fallback arr:call("Set", i, v) (:69)
+-- managed array element set: arr[i] = v, fallback arr:call("Set", i, v)
 local function arr_set(arr, i, v)
     local ok, err = pcall(function() arr[i] = v end)
     if ok then return true end
@@ -607,7 +760,6 @@ local function arr_set(arr, i, v)
 end
 
 -- new managed array of elem type T, length n: sdk.create_managed_array(sdk.typeof(T), n):add_ref_permanent()
--- (valor options_tab.lua:199-200)
 local function new_array(elem, n)
     local rt, e0 = safe(function() return sdk.typeof(elem) end)
     if rt == nil then return nil, "sdk.typeof(" .. elem .. ") nil " .. tostring(e0) end
@@ -1015,11 +1167,28 @@ local request_name_cache_health_check
 local mark_name_cache_dirty
 
 local function run_all()
-    status.runs = status.runs + 1
+    if ENTITIES_ERROR ~= nil then
+        logline("FAIL-CLOSED " .. ENTITIES_ERROR .. " (CONFIG.enabled forced false; nothing done)")
+        CONFIG.enabled = false
+        status.done = true
+        flush_log()
+        return true
+    end
     if not CONFIG.enabled then
+        status.runs = status.runs + 1
         logline("disabled (CONFIG.enabled=false); nothing done")
         status.done = true; flush_log(); return true
     end
+    if not CONFIG.dry_run and not is_save_guard_armed() then
+        local _, reason = evaluate_save_guard(false)
+        if guard_state.status == "refused" and not guard_state.refusal_logged then
+            guard_state.refusal_logged = true
+            logline("FAIL-CLOSED " .. tostring(reason))
+            flush_log()
+        end
+        return false
+    end
+    status.runs = status.runs + 1
     local mgr = get_singleton("snow.enemy.EnemyManager")
     if mgr == nil then return false end
     local names = {}
@@ -1095,9 +1264,31 @@ local function run_all()
 end
 
 -- earliest safe point: first frame where EnemyManager exists (its user data fields are loaded with
--- stmresident at boot [I]); must happen before any quest load (newem-proto.md line 36).
+-- stmresident at boot [I]); must happen before any quest load.
 re.on_frame(function()
+    if ENTITIES_ERROR ~= nil then
+        if not guard_state.refusal_logged then
+            guard_state.refusal_logged = true
+            logline("FAIL-CLOSED " .. ENTITIES_ERROR .. " (CONFIG.enabled forced false)")
+            flush_log()
+        end
+        CONFIG.enabled = false
+        status.done = true
+        return
+    end
     if status.done then
+        if not CONFIG.enabled then return end
+        if not CONFIG.dry_run then
+            local ready, reason = evaluate_save_guard(false)
+            if not ready then
+                if guard_state.status == "refused" and not guard_state.refusal_logged then
+                    guard_state.refusal_logged = true
+                    logline("FAIL-CLOSED " .. tostring(reason))
+                    flush_log()
+                end
+                return
+            end
+        end
         -- eti_retry: grow pending positional arrays as soon as the game has built them (every frame check is a
         -- cheap get_field; LotDataManager builds its reward lists after the first EnemyManager frame [I])
         if status.eti_pending and next(status.eti_pending) then
@@ -1141,13 +1332,13 @@ re.on_frame(function()
             local okp, ep = pcall(grow_pouch)
             if not okp then logline("pouch error: " .. tostring(ep)); CONFIG.pouch = false; flush_log() end
         end
-        if CONFIG.enabled and not CONFIG.dry_run and run_name_cache_frame_tick then
+        if is_live_mutation_allowed() and run_name_cache_frame_tick then
             local ok_nc, err_nc = pcall(run_name_cache_frame_tick)
             if not ok_nc then logline("name cache frame error: " .. tostring(err_nc)); flush_log() end
         end
         -- em_watch (2026-11-27 Quest-Reset fix): detect EnemyManager singleton recreation or _enemyPrefab
         -- shrinking back to vanilla length old_len, clear stale runtime caches, and trigger idempotent re-run.
-        if CONFIG.enabled and not CONFIG.dry_run and os.clock() - (status.em_watch_last or 0) >= 1.0 then
+        if is_live_mutation_allowed() and os.clock() - (status.em_watch_last or 0) >= 1.0 then
             status.em_watch_last = os.clock()
             local em = get_singleton("snow.enemy.EnemyManager")
             if em ~= nil then
@@ -1167,6 +1358,25 @@ re.on_frame(function()
             end
         end
         return
+    end
+    if CONFIG.enabled and not CONFIG.dry_run then
+        local ready, reason = evaluate_save_guard(true)
+        if not ready then
+            if guard_state.status == "waiting" then
+                if not guard_state.wait_logged then
+                    guard_state.wait_logged = true
+                    logline("live injection waiting for save guard: " .. tostring(reason))
+                    flush_log()
+                end
+            else
+                if not guard_state.refusal_logged then
+                    guard_state.refusal_logged = true
+                    logline("FAIL-CLOSED " .. tostring(reason))
+                    flush_log()
+                end
+            end
+            return
+        end
     end
     local ok, err = pcall(run_all)
     if not ok then logline("run error: " .. tostring(err)); status.done = true; flush_log() end
@@ -1642,7 +1852,7 @@ do
         -- call for the custom entity actually entering this quest. Never burst-preload other custom entities
         -- (2026-11-30 fix: indiscriminate 16-monster burst leaked never-unloaded shell prefabs across quest resets).
         sdk.hook(rm, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             guarded_call(g_shell, function()
                 local ot = sdk.to_int64(args[3]) & 0xFFFFFFFF
                 local idx = sdk.to_int64(args[4]) & 0xFFFFFFFF
@@ -1665,7 +1875,7 @@ do
     if m then
         local g_name = make_hook_guard("gui.getEnemyNameMessage", 5)
         sdk.hook(m, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             local ok, skip = guarded_call(g_name, function()
                 local et = sdk.to_int64(args[3]) & 0xFFFFFFFF
                 local s = get_localized_name_managed(et)
@@ -1686,7 +1896,7 @@ do
         gui_hooks.name = true
     end
     -- snow.gui.SnowGuiCommonUtility.Icon hooks (all static methods: args[1]=thread ctx, args[2]=EmTypes).
-    -- Live trace (gu_name_trace/log_20261029_170659.json:192,232,240) verified three active icon entry points:
+    -- Historical runtime call-trace verified three active icon entry points:
     --   1. getBossEnemyIconFrame(EmTypes, Boolean) -> Int32 (310 calls; may be trampolined by RiseQuestLoader.dll)
     --   2. getEnemyIconFrame(EmTypes) -> Int32              (310 calls; NOT trampolined by RiseQuestLoader.dll)
     --   3. getEnemyIconState(EmTypes, Boolean) -> EnemyIconState (975 calls; NOT trampolined by RiseQuestLoader.dll)
@@ -1697,7 +1907,7 @@ do
     if im then
         local g_icon = make_hook_guard("gui.getBossEnemyIconFrame", 5)
         local ok_im = pcall(sdk.hook, im, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             guarded_call(g_icon, function()
                 local et = sdk.to_int64(args[2]) & 0xFFFFFFFF
                 if ICON_PASSTHROUGH_EMTYPES[et] then return end
@@ -1711,7 +1921,7 @@ do
     if im1 then
         local g_icon1 = make_hook_guard("gui.getEnemyIconFrame", 5)
         local ok_im1 = pcall(sdk.hook, im1, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             guarded_call(g_icon1, function()
                 local et = sdk.to_int64(args[2]) & 0xFFFFFFFF
                 if ICON_PASSTHROUGH_EMTYPES[et] then return end
@@ -1725,7 +1935,7 @@ do
     if ims then
         local g_icons = make_hook_guard("gui.getEnemyIconState", 5)
         local ok_ims = pcall(sdk.hook, ims, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             guarded_call(g_icons, function()
                 local et = sdk.to_int64(args[2]) & 0xFFFFFFFF
                 if ICON_PASSTHROUGH_EMTYPES[et] then return end
@@ -1745,7 +1955,7 @@ do
         if ml_info then
             local g_note = make_hook_guard("gui.updateEmMonsterInfoPage", 5)
             sdk.hook(ml_info, function(args)
-                if not CONFIG.enabled then return end
+                if not is_live_mutation_allowed() then return end
                 guarded_call(g_note, function()
                     thread.get_hook_storage().gu_ml_self = sdk.to_managed_object(args[2])
                 end)
@@ -1782,10 +1992,10 @@ do
             gui_hooks.note = true
         end
     end
-    -- Map icon / "undiscovered" label (user report 2026-10-29: the 769 map entry shows as an undiscovered Rathian).
-    -- gu_name_trace log_20261029_170659: snow.gui.GuiManager.isEnemyIconNotHide(EnemyTypeIndex 116) ran 488 times
-    -- and always returned false; the hunter record has never seen the new index. A new index answers like its
-    -- source slot (convertEnemyTypeIndex(src_emtype)), so the icon is visible exactly when Rathian's would be.
+    -- Map icon / "undiscovered" label:
+    -- Historical runtime call-trace showed snow.gui.GuiManager.isEnemyIconNotHide(EnemyTypeIndex 116)
+    -- always returning false because HunterRecord never records idx >= 116. A custom index answers like
+    -- its source slot (convertEnemyTypeIndex(src_emtype)), so the icon is visible whenever the source is.
     local gt = sdk.find_type_definition("snow.gui.GuiManager")
     local hm = gt and gt:get_method("isEnemyIconNotHide(snow.enemy.EnemyDef.EnemyTypeIndex)")
     local SRC_IDX = {}
@@ -1809,7 +2019,7 @@ do
         -- instance method: args[2] = GuiManager, args[3] = EnemyTypeIndex
         local g_hide = make_hook_guard("gui.isEnemyIconNotHide", 5)
         sdk.hook(hm, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             guarded_call(g_hide, function()
                 local idx = sdk.to_int64(args[3]) & 0xFFFFFFFF
                 if idx >= 116 then
@@ -1820,9 +2030,9 @@ do
         end, function(retval) return retval end)
         gui_hooks.hide = true
     end
-    -- The map label calls getEnemyNameMessage with the SOURCE EmType (gu_name_trace: EmType 1 x11 -> "雌火龙",
-    -- 769 only x4) [I: the label goes EnemyTypeIndex -> EnemyManager.convertEnemyType(index), whose reverse table
-    -- was not grown]. convertEnemyType(new index) answers the entity's own EmType, the inverse of step 1.
+    -- The map label calls getEnemyNameMessage with the SOURCE EmType (historical runtime call-trace showed
+    -- source EmType queried via EnemyManager.convertEnemyType(index), whose reverse table was not grown).
+    -- convertEnemyType(new index) answers the entity's own EmType, the inverse of step 1.
     local et_t = sdk.find_type_definition("snow.enemy.EnemyManager")
     local cm = et_t and et_t:get_method("convertEnemyType(snow.enemy.EnemyDef.EnemyTypeIndex)")
     local ET_BY_INDEX = {}
@@ -1830,7 +2040,7 @@ do
     if cm then
         local g_rev = make_hook_guard("gui.convertEnemyType", 5)
         sdk.hook(cm, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             guarded_call(g_rev, function()
                 thread.get_hook_storage().gu_cidx = sdk.to_int64(args[3]) & 0xFFFFFFFF
             end)
@@ -1871,14 +2081,15 @@ do
         local p1 = ps[1] and safe(function() return ps[1]:get_full_name() end)
         seen_sigs[#seen_sigs + 1] = (safe(function() return m:get_name() end) or "?") .. "(" .. tostring(p1) .. "/" .. #ps .. ")"
     end
-    logline("bitset methods (logged only, guard lives in gu_index_guard.lua): " .. (bt and table.concat(seen_sigs, ", ") or "type NOT found"))
+    logline("bitset methods (logged only, guard lives in gu_sb_index_guard.lua): " .. (bt and table.concat(seen_sigs, ", ") or "type NOT found"))
     flush_log()
 end
 
--- Prefab unload and hunter-notes lists, also from the reference mod (glavenus.lua:326-340, :789-816):
--- EnemyManager.questEnd() inlines a native 0..old_len-1 unload loop and unloadAllEnemyPrefab() does the same, so
--- the new indices stay loaded across quests unless unloaded here; snow.GuiEnemyDisplayList keeps EnemySordId
--- (one Int32 per EnemyTypeIndex) and EnemyBossDisplayList / EnemyBossIndexDisplayList (the hunter-notes order).
+-- Prefab unload and hunter-notes display lists (RE Engine native behavior):
+-- EnemyManager.questEnd() and unloadAllEnemyPrefab() execute a native 0..old_len-1 unload loop, so
+-- custom indices >= old_len stay loaded across quests unless explicitly unloaded here;
+-- snow.GuiEnemyDisplayList keeps EnemySordId (one Int32 per EnemyTypeIndex) and
+-- EnemyBossDisplayList / EnemyBossIndexDisplayList (the hunter-notes order).
 do
     local em_t = sdk.find_type_definition("snow.enemy.EnemyManager")
     local NEW_BY_INDEX, NEW_BY_EMTYPE = {}, {}
@@ -1916,13 +2127,13 @@ do
     end
 
     -- Track custom EnemyTypeIndex prefabs genuinely requested in this quest via the real native entry points
-    -- (mhrise-image.bin verified: requestLoadEnemy(EmTypes) and requestLoadEnemyIndex(EnemyTypeIndex), replacing
+    -- (x64 disassembly verified: requestLoadEnemy(EmTypes) and requestLoadEnemyIndex(EnemyTypeIndex), replacing
     -- the uncalled loadEnemyPrefab hook). Distinct hook-storage keys prevent nested call clobbering.
     local req_em_m = em_t and (em_t:get_method("requestLoadEnemy(snow.enemy.EnemyDef.EmTypes)") or em_t:get_method("requestLoadEnemy"))
     if req_em_m then
         local g_req_em = make_hook_guard("EnemyManager.requestLoadEnemy", 5)
         sdk.hook(req_em_m, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             guarded_call(g_req_em, function()
                 local et = sdk.to_int64(args[3]) & 0xFFFFFFFF
                 local e = NEW_BY_EMTYPE[et]
@@ -1953,7 +2164,7 @@ do
     if req_idx_m then
         local g_req_idx = make_hook_guard("EnemyManager.requestLoadEnemyIndex", 5)
         sdk.hook(req_idx_m, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             guarded_call(g_req_idx, function()
                 local idx = sdk.to_int64(args[3]) & 0xFFFFFFFF
                 local st = thread.get_hook_storage()
@@ -2021,7 +2232,7 @@ do
         if m then
             local g_em = make_hook_guard("EnemyManager." .. spec.name, 5)
             sdk.hook(m, function(args)
-                if not CONFIG.enabled then return end
+                if not is_live_mutation_allowed() then return end
                 guarded_call(g_em, function()
                     thread.get_hook_storage()[spec.key] = sdk.to_managed_object(args[2])
                 end)
@@ -2040,7 +2251,7 @@ do
         end
     end
 
-    -- Quest lifecycle hooks (2026-11-30 mhrise-image.bin disassembly fix):
+    -- Quest lifecycle hooks (x64 disassembly verified):
     --   - onQuestReturn() only sets the end flag + 12s return countdown while the boss is STILL active in scene;
     --     calling unloadEnemyPrefabIndex here destroys live via.Prefab.Standby & ShellOwnerManager handles.
     --   - notifyReset() likewise fires before the scene tears down. Both are log-only; NEVER unload here.
@@ -2051,12 +2262,12 @@ do
     if qc_m then
         local g_qc = make_hook_guard("QuestManager.questCancel()", 5)
         sdk.hook(qc_m, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             guarded_call(g_qc, function()
                 thread.get_hook_storage().gu_qm_cancel = sdk.to_managed_object(args[2])
             end)
         end, function(retval)
-            if not CONFIG.enabled then return retval end
+            if not is_live_mutation_allowed() then return retval end
             guarded_call(g_qc, function()
                 local st = thread.get_hook_storage()
                 local qm = st.gu_qm_cancel
@@ -2083,7 +2294,7 @@ do
         if m then
             local g_qm = make_hook_guard("QuestManager." .. mname, 5)
             sdk.hook(m, function(args) end, function(retval)
-                if not CONFIG.enabled then return retval end
+                if not is_live_mutation_allowed() then return retval end
                 guarded_call(g_qm, function()
                     logline(string.format("quest hook: QuestManager.%s at %.1fs (deferred; no active-scene unload)", mname, os.clock()))
                     if request_name_cache_health_check then request_name_cache_health_check("QuestManager." .. mname) end
@@ -2143,20 +2354,20 @@ do
     local gs = gui_t and gui_t:get_method("start")
     if gs then
         sdk.hook(gs, function(args)
-            if not CONFIG.enabled then return end
+            if not is_live_mutation_allowed() then return end
             thread.get_hook_storage().gu_gui = sdk.to_managed_object(args[2])
         end,
             function(retval)
                 local st = thread.get_hook_storage()
                 local g = st and st.gu_gui
                 if st then st.gu_gui = nil end
-                if g then pcall(extend_display, g) end
+                if g and is_live_mutation_allowed() then pcall(extend_display, g) end
                 return retval
             end)
     end
     -- script reload after GuiEnemyDisplayList.start already ran: extend once from on_frame
     re.on_frame(function()
-        if display_checked or not CONFIG.enabled then return end
+        if display_checked or not is_live_mutation_allowed() then return end
         local g = sdk.get_managed_singleton("snow.GuiEnemyDisplayList")
         if g == nil then return end
         display_checked = true
@@ -2169,10 +2380,45 @@ re.on_draw_ui(function()
     imgui.text(string.format("config=%s enabled=%s dry_run=%s runtime_user=%s runs=%d step1=%s",
         CONFIG_FROM, tostring(CONFIG.enabled), tostring(CONFIG.dry_run),
         tostring(CONFIG.runtime_user), status.runs, tostring(status.step1)))
+    imgui.text(string.format("entities=%d/%d (%s) | save_guard_armed=%s",
+        #ENTITIES, MAX_CUSTOM_ENTITIES, ENTITIES_FROM, tostring(is_save_guard_armed())))
+    if ENTITIES_ERROR ~= nil then
+        local emsg = "FAIL-CLOSED (entities.json): " .. tostring(ENTITIES_ERROR)
+        if not pcall(function() imgui.text_colored(emsg, 0xFF4040FF) end) then
+            imgui.text(emsg)
+        end
+    end
+    if CONFIG.enabled and not CONFIG.dry_run then
+        local ready, reason = evaluate_save_guard(false)
+        if not ready then
+            local gmsg = "SAVE GUARD BLOCK: " .. tostring(reason)
+            if not pcall(function() imgui.text_colored(gmsg, 0xFF4040FF) end) then
+                imgui.text(gmsg)
+            end
+        else
+            imgui.text("SAVE GUARD: ARMED (_G.GU_SB_INDEX_GUARD.active == true)")
+        end
+    end
     local ch_en, v_en = imgui.checkbox("enabled", CONFIG.enabled)
-    if ch_en then CONFIG.enabled = v_en; if v_en then status.done = false end end
+    if ch_en then
+        if ENTITIES_ERROR ~= nil then
+            CONFIG.enabled = false
+        else
+            CONFIG.enabled = v_en
+            guard_state.refusal_logged = false
+            guard_state.wait_logged = false
+            guard_wait_frames = 0
+            if v_en then status.done = false end
+        end
+    end
     local ch_dr, v_dr = imgui.checkbox("dry_run", CONFIG.dry_run)
-    if ch_dr then CONFIG.dry_run = v_dr end
+    if ch_dr then
+        CONFIG.dry_run = v_dr
+        guard_state.refusal_logged = false
+        guard_state.wait_logged = false
+        guard_wait_frames = 0
+        if CONFIG.enabled and not v_dr then status.done = false end
+    end
     local ch_ru, v_ru = imgui.checkbox("runtime_user", CONFIG.runtime_user)
     if ch_ru then CONFIG.runtime_user = v_ru end
     local ch_et, v_et = imgui.checkbox("eti_arrays", CONFIG.eti_arrays)
@@ -2215,7 +2461,14 @@ re.on_draw_ui(function()
     for _, t in ipairs(TABLES) do
         imgui.text(string.format("row %d %s: %s", t.row, t.name, tostring(status.tables[t.row])))
     end
-    if imgui.button("Re-run (idempotent)") then status.done = false end
+    if imgui.button("Re-run (idempotent)") then
+        if ENTITIES_ERROR == nil then
+            guard_state.refusal_logged = false
+            guard_state.wait_logged = false
+            guard_wait_frames = 0
+            status.done = false
+        end
+    end
     imgui.tree_pop()
 end)
 

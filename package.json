@@ -1,6 +1,6 @@
 {
   "name": "mhrs-reframework-kit",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Clean-room REFramework Lua runtime framework, zero-dependency Lua 5.3 AST hook auditor, and RE Engine modding engineering handbooks for Monster Hunter Rise: Sunbreak independent custom content mods",
   "license": "MIT",
   "type": "module",

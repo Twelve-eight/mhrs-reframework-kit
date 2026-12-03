@@ -2,6 +2,26 @@
 
 All notable changes to `mhrs-reframework-kit` are documented in this file.
 
+## [1.0.1] - 2026-12-03
+
+### Added
+- **Hard Save-Guard Runtime Coupling (`_G.GU_SB_INDEX_GUARD`)**:
+  - `lua/gu_sb_index_guard.lua` now exports and maintains `_G.GU_SB_INDEX_GUARD` (`loaded`, `enabled`, `dry_run`, `design_cap = 116`, `installed`, `total`, `missing`, `hook_errors`, `gave_up`, `active`) on load, after every `install_pending()`, and when `gave_up` flips true, and displays a prominent UI warning listing unresolved target keys whenever installation is incomplete.
+  - `lua/gu_newem_inject.lua` now enforces `is_save_guard_armed()` (`_G.GU_SB_INDEX_GUARD.active == true`) across live injection (`run_all`, `re.on_frame`, and all live GUI/shell/prefab hooks), handles `autorun/` load order cleanly via a startup grace window and active-retry wait, and fails closed with single-shot logging + UI warning if the guard is missing, disabled, in `dry_run`, or `gave_up` (`dry_run = true` remains allowed for read-only inspection).
+- **Fail-Closed `entities.json` Loading & 12-Entity Cap (`lua/gu_newem_inject.lua`)**:
+  - Wrapped `json.load_file("gu_newem/entities.json")` in `pcall` with strict structural/index validation and enforced `#ENTITIES <= 12` (`EnemyTypeIndex 116..127`, within the 128-bit `BitSetFlag` ceiling); any parse or schema error forces `CONFIG.enabled = false` and retains the built-in entry for read-only inspection only.
+- **Clean-Room Save Guard Evidence Handbook (`docs/practice/17-save-guard-evidence.md`)**:
+  - Added handbook `17` (bringing `docs/practice/` to 10 handbooks, `08`–`17`) covering save-file vs. per-session runtime arrays, all 6 hooked `System.Void` writers with TDB v71 / x64 disassembly RVAs explicitly graded `[U]` in this standalone asset-free repository, omitted-method justifications, and `_G.GU_SB_INDEX_GUARD` coupling semantics.
+- **Test Suite Hardening (`tests/run-all.mjs`)**:
+  - Added `SECRET_OR_TOKEN_PATTERN` compliance rule with dynamically constructed synthetic positive controls, static guard-coupling verification (`_G.GU_SB_INDEX_GUARD` export/check), and an empty-directory fail-closed CLI negative test for `tools/audit-lua-hooks.mjs`.
+
+### Changed
+- **Upgraded Static Auditor Capabilities**: Synced `tools/audit-lua-hooks.mjs` and `tools/lua53-ast.mjs` byte-identically with `rise-to-gu` v1.3.1 — adds SDK alias & bracket-index tracking, strict Lua 5.3 short-string escape validation, **76/76** built-in adversarial self-tests, and fail-closed non-zero exit (`2`) on empty/zero-Lua or missing target paths.
+- **Documentation & Comment Alignment**:
+  - Updated `README.md` Quick Start to mandate installing `gu_sb_index_guard.lua` (`dry_run = false`) first, clarified `lua53-ast.mjs` syntax-level scope, exact compliance scanner rule coverage, `gu_sb_index_guard.lua` fail-closed boundary (`idx >= 116` / unparseable fails closed; unresolved live `stores` permits `idx < 116`), per-session `log_<session>.json` pruning, and non-destructive runtime wording.
+  - Updated `docs/practice/README.md` to index 10 handbooks (`08`–`17`) with an explicit scope note for historical offline asset filenames cited in handbooks `08`–`16`.
+  - Updated `lua/gu_manual_deviant_menu.lua` save-safety notice from `index >= 120` to `custom entities (index >= 116)`, fixed `gu_index_guard.lua` typo in `lua/gu_newem_inject.lua`, and cleaned up legacy/private comment references in `gu_sb_index_guard.lua` and `gu_newem_inject.lua`.
+
 ## [1.0.0] - 2026-12-02
 
 ### Added

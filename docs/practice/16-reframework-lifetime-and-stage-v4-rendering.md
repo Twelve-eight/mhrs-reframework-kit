@@ -31,7 +31,7 @@
 
 ```bash
 node tools/audit-lua-hooks.mjs --selftest
-# 期望：SELFTEST PASS: 56/56 checks, engine=lua53-ast
+# 期望：SELFTEST PASS: 76/76 checks, engine=lua53-ast
 
 node tools/audit-lua-hooks.mjs lua/
 # 期望：AUDIT PASS: 0 issues across 17 Lua file(s) (engine=lua53-ast)

@@ -1,33 +1,42 @@
 --[[
 gu_sb_index_guard.lua -- REFramework autorun script, Monster Hunter Rise: Sunbreak
-                         Minimal, explicit per-EnemyTypeIndex SAVE guard (no array is ever grown)
+                         Minimal, explicit per-EnemyTypeIndex SAVE guard
+                         (no save array is ever grown; per-session runtime arrays are managed separately by gu_newem_inject.lua)
 
 WHY
-  Vanilla EnemyDef.EnemyTypeIndex ends at 115 (TotalNum = 116,
-  TDB enum definition). A new entity gets index 116+, and up to 147 is
-  planned, while every per-index save array is 120 entries long
-    snow.HunterRecordManager.TempEnemyHuntingCount        +144  System.UInt32[120]
-    snow.HunterRecordManager.TempMysteryEnemyHuntingCount +152  System.UInt32[120]
-    snow.HunterRecordManager.TempEnemyCaptureCount        +184  System.UInt32[120]
-    snow.HunterRecordManager.TempEnemySizeMin / SizeMax   +200 / +208  System.Single[120]
-  (offsets: REFramework TDB type export, snow.HunterRecordManager fields; length: live runtime check,
-  System.UInt32[] len 120)
-  and every save BitSetFlag<EnemyTypeIndex> is 128 bits (4 x UInt32 `_Flag`). A native store at
-  idx >= length is unchecked and overwrites the neighbouring heap object. Growing the arrays is
-  forbidden (it changes the save shape), so the only safe reaction is to refuse the store.
+  Vanilla EnemyDef.EnemyTypeIndex ends at 115 (TotalNum = 116, TDB enum definition).
+  Custom entities use indices 116..127 (hard-capped at 12 entities in gu_newem_inject.lua).
+  Physical save arrays have two distinct bounds:
+    * snow.HunterRecordManager / HunterReocrdSaveData arrays hold 120 entries:
+        TempEnemyHuntingCount        +144  System.UInt32[120]
+        TempMysteryEnemyHuntingCount +152  System.UInt32[120]
+        TempEnemyCaptureCount        +184  System.UInt32[120]
+        TempEnemySizeMin / SizeMax   +200 / +208  System.Single[120]
+      and every save BitSetFlag<EnemyTypeIndex> is 128 bits (4 x UInt32 `_Flag`, init(120)).
+    * snow.gui.GuiMonsterList.EmMonsterListSaveData photo arrays hold 116 entries.
+  A native store past array length is unchecked and overwrites the neighbouring heap object.
+  Growing save arrays is forbidden (it alters the serialized save shape), and design_cap = 116
+  matches EnemyDef.EnemyTypeIndex.TotalNum = 116 so custom entities (116..127) never pollute
+  reserved HunterRecord slots 116..119 or overflow 116-entry photo arrays / 120+ / 128+ bounds.
+  Per-session runtime arrays (EnemyConvertIndex, TABLES, ETI_ARRAYS, OtItemPouch) are NOT save
+  arrays and are grown in memory separately by gu_newem_inject.lua.
 
 WHAT (and what this script deliberately does NOT do)
   * TARGETS is an explicit list of exact method signatures parsed from the SDK export (name + full
     parameter list). Nothing is discovered by scanning a holder's method list, which caused an
     earlier prototype guard (every method of 12 types + constructors, ~40 hooks) to contribute
     to startup exits and hot base-class hook freezes.
-  * Per call the index argument is FIRST checked fail-closed against t.design_cap / CONFIG.save_design_cap
-    (120 for HunterRecordManager save arrays; 116 for GuiMonsterList photo arrays), and then against
-    the LIVE length of the array(s) that method writes. On any error or unparseable index, the hook
-    fails closed (SKIP_ORIGINAL when dry_run = false) and increments error_skip separately from OOB skip.
+  * Per call the index argument is FIRST checked fail-closed against t.design_cap (116 for all 6
+    save writers, matching EnemyTypeIndex.TotalNum = 116 so custom entities 116..127 never write
+    reserved slots 116..119 or overflow 116-entry photo arrays), and then against the LIVE length
+    of the array(s) that method writes (when resolvable; if stores cannot resolve a live length,
+    idx < 116 is permitted). On any error or unparseable index, the hook fails closed
+    (SKIP_ORIGINAL when dry_run = false) and increments error_skip separately from OOB skip.
   * Out of range -> SKIP_ORIGINAL for the void writers in TARGETS (post hook not needed: the guarded
     methods return void, so nothing has to be answered). In range -> the call is passed through
     untouched.
+  * Exports _G.GU_SB_INDEX_GUARD so gu_newem_inject.lua can enforce hard runtime coupling before
+    enabling live entity injection.
   * CONFIG.dry_run = false by default (active F1 protection): out-of-range writes are skipped and logged.
   * Every skip is logged with method + index (`GUARD skip`) or error reason (`GUARD error-skip`); every hook body is wrapped in pcall. After CONFIG.max_errors = 5
     errors, verbose logging / live array probing is silenced while the static fail-closed design_cap check
@@ -87,7 +96,8 @@ local function S2(from, f1, f2, mul) return { from = from, path = { f1, f2 }, mu
 -- Every method below is a System.Void writer of the holder that takes the index as parameter 1
 -- (SDK export, snow.HunterRecordManager). Read-only methods (isFindEnemy, isEnemyHunt*, is*Crown,
 -- isCrownEnable) and updateMostHuntingEnemyTypeIndex (writes the scalar TempMostHuntMonster only) are
--- deliberately absent: they cannot corrupt an array. See IndexGuardV2.md for the full classification.
+-- deliberately absent: they cannot corrupt an array. See docs/practice/17-save-guard-evidence.md for
+-- the full classification and disassembly evidence.
 local TARGETS = {
     {
         key = "counteEnemy",
@@ -95,8 +105,8 @@ local TARGETS = {
         method = "counteEnemy(" .. INDEX_ENUM .. ", snow.quest.EmEndType, System.Boolean, System.Boolean)",
         arg = 1,
         design_cap = 116,
-        -- [C] Aligns with EnemyDef.EnemyTypeIndex.TotalNum = 116 (0..115 vanilla): although the physical save arrays
-        -- hold 120 entries, blocking idx >= 116 keeps custom entities (116..126) from polluting reserved slots 116..119.
+        -- Aligns with EnemyDef.EnemyTypeIndex.TotalNum = 116 (0..115 vanilla): although physical save arrays
+        -- hold 120 entries, blocking idx >= 116 keeps custom entities (116..127) from polluting reserved slots 116..119.
         stores = {
             S("self", "TempEnemyHuntingCount"), S("self", "TempEnemyCaptureCount"),
             S("self", "TempMysteryEnemyHuntingCount"),
@@ -121,8 +131,8 @@ local TARGETS = {
         method = "findEnemy(" .. INDEX_ENUM .. ", System.Boolean)",
         arg = 1,
         design_cap = 116,
-        -- [C] EnemyFindFlag._Flag is 4 u32 = 128 bits (init(120)), but tightening design_cap to 116
-        -- (TotalNum = 116) ensures zero save-flag writes for custom entities (116..126); minimap icon visibility
+        -- EnemyFindFlag._Flag is 4 u32 = 128 bits (init(120)), but tightening design_cap to 116
+        -- (TotalNum = 116) ensures zero save-flag writes for custom entities (116..127); minimap icon visibility
         -- for idx >= 116 is safely handled by gu_newem_inject.lua's isEnemyIconNotHide hook.
         stores = { S2("save", "EnemyFindFlag", "_Flag", BITS_PER_WORD),
                    S2("self", "TempEnemyFirstFindFlag", "_Flag", BITS_PER_WORD),
@@ -156,8 +166,8 @@ local TARGETS = {
         method = "setMonsterCustomPhotoIndex(System.Int32, System.Guid)",
         arg = 0, -- resolved from receiver's selected MonsterInfo._emID (+0x10), never param 1 (photo_index)
         design_cap = 116,
-        -- [C] Both GuiMonsterList.setMonsterCustomPhotoIndex & GuiManager.setMonsterCustomPhotoIndex (0x4139a0 -> 0x352b9f0)
-        --     have SDK return type `System.Void` (sdk-types-0606.json:72387, 70767), so SKIP_ORIGINAL is ABI-safe.
+        -- Both GuiMonsterList.setMonsterCustomPhotoIndex & GuiManager.setMonsterCustomPhotoIndex (0x4139a0 -> 0x352b9f0)
+        -- have SDK return type `System.Void` (see docs/practice/17-save-guard-evidence.md), so SKIP_ORIGINAL is ABI-safe.
         -- [C] RVA 0x352b9f0 writes the three 116-entry photo arrays at index r15 = MonsterInfo._emID (+0x10)
         -- obtained from getCurrentMonsterInfo() (0x34a0780) without bounds checking (idx >= 116 overflows).
         -- Trade-off: if getCurrentMonsterInfo() / _emID fails to read, guard fails closed for ALL monsters (incl. vanilla) -> err_skips.
@@ -423,11 +433,37 @@ end
 -- lookup, NEVER from sdk.hook's return value: REFramework returns nil on success, so checking the
 -- return value causes false-negative "failed" logs and duplicate hook installs.
 local installed, missing, hook_errors, attempts = 0, 0, 0, 0
+local frame = 0
+local gave_up = false
+
+local function publish_guard_state()
+    local active = (CONFIG.enabled == true
+        and CONFIG.dry_run == false
+        and installed == #ALL
+        and #ALL > 0
+        and missing == 0
+        and hook_errors == 0)
+    _G.GU_SB_INDEX_GUARD = {
+        loaded = true,
+        enabled = CONFIG.enabled,
+        dry_run = CONFIG.dry_run,
+        design_cap = 116,
+        installed = installed,
+        total = #ALL,
+        missing = missing,
+        hook_errors = hook_errors,
+        gave_up = gave_up,
+        active = active,
+    }
+end
 
 local function install_pending()
-    if not CONFIG.enabled then return end
+    if not CONFIG.enabled then
+        publish_guard_state()
+        return
+    end
     attempts = attempts + 1
-    local still, now_installed, still_missing = 0, 0, 0
+    local still, now_installed, still_missing, still_hook_errors = 0, 0, 0, 0
     for _, t in ipairs(ALL) do
         if t.status == nil or t.status == "pending" or t.status == "type-missing"
             or t.status == "method-missing" or t.status == "hook-error" then
@@ -455,7 +491,7 @@ local function install_pending()
                     else
                         t.status = "hook-error"
                         t.error = tostring(err)
-                        hook_errors = hook_errors + 1
+                        still_hook_errors = still_hook_errors + 1
                         still = still + 1
                         logline(string.format("hook failed %s.%s: %s", t.owner, t.method, tostring(err)))
                     end
@@ -464,18 +500,19 @@ local function install_pending()
         end
     end
     missing = still_missing
+    hook_errors = still_hook_errors
+    publish_guard_state()
     if now_installed > 0 or attempts == 1 then
-        logline(string.format("install attempt %d: installed=%d pending=%d attempts_left=%d dry_run=%s",
+        logline(string.format("install attempt %d: installed=%d pending=%d attempts_left=%d dry_run=%s active=%s",
             attempts, now_installed, still, math.max(0, CONFIG.max_install_attempts - attempts),
-            tostring(CONFIG.dry_run)))
+            tostring(CONFIG.dry_run), tostring(_G.GU_SB_INDEX_GUARD and _G.GU_SB_INDEX_GUARD.active)))
     end
     flush(true)
 end
 
+publish_guard_state()
 install_pending()
 
-local frame = 0
-local gave_up = false
 re.on_frame(function()
     frame = frame + 1
     if (missing > 0 or hook_errors > 0) and attempts < CONFIG.max_install_attempts
@@ -484,6 +521,7 @@ re.on_frame(function()
     end
     if not gave_up and attempts >= CONFIG.max_install_attempts and (missing > 0 or hook_errors > 0) then
         gave_up = true
+        publish_guard_state()
         logline(string.format("giving up after %d attempts: %d target(s) unresolved (the rest stays hooked)",
             attempts, missing + hook_errors))
         flush(true)
@@ -491,23 +529,39 @@ re.on_frame(function()
     if (frame % 60) == 0 then flush(false) end
 end)
 
-logline(string.format("loaded; enabled=%s dry_run=%s targets=%d runtime=%s session=%s",
-    tostring(CONFIG.enabled), tostring(CONFIG.dry_run), #ALL, tostring(CONFIG.guard_runtime), session))
+logline(string.format("loaded; enabled=%s dry_run=%s active=%s targets=%d runtime=%s session=%s",
+    tostring(CONFIG.enabled), tostring(CONFIG.dry_run),
+    tostring(_G.GU_SB_INDEX_GUARD and _G.GU_SB_INDEX_GUARD.active),
+    #ALL, tostring(CONFIG.guard_runtime), session))
 flush(true)
 
 pcall(function()
     re.on_draw_ui(function()
         if not imgui.tree_node("GU Save Index Guard (F1 Protection)") then return end
         local min_cap, max_cap = nil, nil
+        local unresolved = {}
         for _, t in ipairs(ALL) do
             local c = t.design_cap or CONFIG.save_design_cap or 120
             if min_cap == nil or c < min_cap then min_cap = c end
             if max_cap == nil or c > max_cap then max_cap = c end
+            if t.status ~= "installed" then
+                unresolved[#unresolved + 1] = string.format("%s(%s)", t.key, tostring(t.status or "pending"))
+            end
         end
         local cap_str = (min_cap == max_cap) and tostring(min_cap or CONFIG.save_design_cap) or (tostring(min_cap) .. ".." .. tostring(max_cap))
-        imgui.text(string.format("enabled=%s | dry_run=%s | effective_cap=%s (HunterRecord=116, save_design_cap=%d) | hooks=%d/%d | oob_skips=%d | err_skips=%d",
-            tostring(CONFIG.enabled), tostring(CONFIG.dry_run), cap_str, CONFIG.save_design_cap,
+        local is_active = _G.GU_SB_INDEX_GUARD and _G.GU_SB_INDEX_GUARD.active or false
+        imgui.text(string.format("enabled=%s | dry_run=%s | active=%s | effective_cap=%s (HunterRecord=116, save_design_cap=%d) | hooks=%d/%d | oob_skips=%d | err_skips=%d",
+            tostring(CONFIG.enabled), tostring(CONFIG.dry_run), tostring(is_active), cap_str, CONFIG.save_design_cap,
             installed, #ALL, #ROWS, #ERROR_SKIPS))
+        if gave_up or missing > 0 or hook_errors > 0 then
+            local warn_msg = string.format(
+                "WARNING: SAVE GUARD INCOMPLETE (%d/%d hooked, gave_up=%s) -- DO NOT SAVE ON A MAIN PROFILE! Unresolved: %s",
+                installed, #ALL, tostring(gave_up), (#unresolved > 0 and table.concat(unresolved, ", ") or "none")
+            )
+            if not pcall(function() imgui.text_colored(warn_msg, 0xFF4040FF) end) then
+                imgui.text(warn_msg)
+            end
+        end
         imgui.text("NOTE: HunterRecordManager & GuiMonsterList writes are blocked at idx >= 116; always play custom entities on a backed-up test save.")
         imgui.tree_pop()
     end)

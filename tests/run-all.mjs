@@ -6,8 +6,9 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -71,6 +72,16 @@ const CONTENT_RULES = [
     id: "STEAM_API_DLL",
     re: /\bsteam_api(?:64)?\.dll\b/i,
     samples: ["load steam_api64.dll"],
+  },
+  {
+    id: "SECRET_OR_TOKEN_PATTERN",
+    re: /(?:\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16})\b|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----)/,
+    samples: [
+      "token=" + "ghp_" + "a".repeat(36),
+      "token=" + "github_pat_" + "b".repeat(24),
+      "-----BEGIN " + "PRIVATE KEY-----",
+      "key=" + "sk-" + "c".repeat(32),
+    ],
   },
 ];
 
@@ -204,7 +215,7 @@ function runCommandStep(label, args) {
 }
 
 function step1AuditorSelftest() {
-  const out = runCommandStep("1/4 Lua AST Auditor --selftest", ["tools/audit-lua-hooks.mjs", "--selftest"]);
+  const out = runCommandStep("1/6 Lua AST Auditor --selftest", ["tools/audit-lua-hooks.mjs", "--selftest"]);
   assert.match(out, /SELFTEST PASS:.*engine=lua53-ast/);
 }
 
@@ -216,12 +227,39 @@ function step2AuditProductionLua() {
     EXPECTED_LUA_FILES,
     `lua/ whitelist mismatch: got ${actual.length} file(s) [${actual.join(", ")}]`,
   );
-  const out = runCommandStep("2/4 Production Lua AST Audit (17/17)", ["tools/audit-lua-hooks.mjs", "lua/"]);
+  const out = runCommandStep("2/6 Production Lua AST Audit (17/17)", ["tools/audit-lua-hooks.mjs", "lua/"]);
   assert.match(out, /AUDIT PASS: 0 issues across 17 Lua file\(s\) \(engine=lua53-ast\)/);
 }
 
-function step3CompliancePositiveControlAndRepoScan() {
-  console.log("\n=== [3/4 Positive-Control Structural Compliance & Binary Scan] ===");
+function step3GuardCouplingCheck() {
+  console.log("\n=== [3/6 Save-Guard Runtime Coupling Static Check] ===");
+  const guardSrc = fs.readFileSync(path.join(REPO_ROOT, "lua", "gu_sb_index_guard.lua"), "utf8");
+  const injectSrc = fs.readFileSync(path.join(REPO_ROOT, "lua", "gu_newem_inject.lua"), "utf8");
+  assert.match(
+    guardSrc,
+    /_G\.GU_SB_INDEX_GUARD\s*=/,
+    "gu_sb_index_guard.lua must export _G.GU_SB_INDEX_GUARD",
+  );
+  assert.match(
+    injectSrc,
+    /_G\.GU_SB_INDEX_GUARD/,
+    "gu_newem_inject.lua must inspect _G.GU_SB_INDEX_GUARD",
+  );
+  assert.match(
+    injectSrc,
+    /local\s+function\s+is_save_guard_armed\s*\(/,
+    "gu_newem_inject.lua must define is_save_guard_armed()",
+  );
+  assert.match(
+    injectSrc,
+    /MAX_CUSTOM_ENTITIES\s*=\s*12\b/,
+    "gu_newem_inject.lua must enforce MAX_CUSTOM_ENTITIES = 12",
+  );
+  console.log("GUARD COUPLING PASS: _G.GU_SB_INDEX_GUARD export/check + 12-entity cap verified");
+}
+
+function step4CompliancePositiveControlAndRepoScan() {
+  console.log("\n=== [4/6 Positive-Control Structural Compliance & Binary Scan] ===");
 
   // Positive control: prove every detector catches synthetic violations BEFORE trusting 0-hit repo results.
   for (const rule of CONTENT_RULES) {
@@ -280,8 +318,8 @@ function step3CompliancePositiveControlAndRepoScan() {
   console.log(`COMPLIANCE PASS: 0 leaks across ${allFiles.length} repository file(s)`);
 }
 
-function step4MarkdownLinksCheck() {
-  console.log("\n=== [4/4 Local Markdown Link Integrity Check] ===");
+function step5MarkdownLinksCheck() {
+  console.log("\n=== [5/6 Local Markdown Link Integrity Check] ===");
   // Positive control: prove link scanner catches broken targets, sibling-dir escape, and file:// URIs,
   // while ignoring links inside fenced code blocks.
   const dummyFile = path.join(REPO_ROOT, "README.md");
@@ -320,8 +358,30 @@ function step4MarkdownLinksCheck() {
   console.log(`MARKDOWN LINKS PASS: ${checked} local link(s) verified across ${mdFiles.length} Markdown file(s) (positive control 6/6)`);
 }
 
+function step6AuditorEmptyDirCheck() {
+  console.log("\n=== [6/6 Lua AST Auditor CLI Empty-Dir Fail-Closed Check] ===");
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "mhrs-kit-empty-"));
+  try {
+    const res = spawnSync(process.execPath, ["tools/audit-lua-hooks.mjs", emptyDir], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.notEqual(
+      res.status,
+      0,
+      `Expected audit-lua-hooks.mjs on empty dir to exit non-zero, got status=${res.status}\nstdout=${res.stdout}\nstderr=${res.stderr}`,
+    );
+    console.log(`CLI EMPTY-DIR FAIL-CLOSED PASS: exit status=${res.status}`);
+  } finally {
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+  }
+}
+
 step1AuditorSelftest();
 step2AuditProductionLua();
-step3CompliancePositiveControlAndRepoScan();
-step4MarkdownLinksCheck();
+step3GuardCouplingCheck();
+step4CompliancePositiveControlAndRepoScan();
+step5MarkdownLinksCheck();
+step6AuditorEmptyDirCheck();
 console.log("\nALL TESTS PASS: mhrs-reframework-kit 100% clean & verified.");

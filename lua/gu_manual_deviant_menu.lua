@@ -284,7 +284,7 @@ end
 re.on_draw_ui(function()
     if not imgui.tree_node(string.format("GU All-%d Deviant Master Rank Quest Map (Mode A)", #DEVIANTS)) then return end
     imgui.text("Standard: NEVER modifies Village quests. Only MR Hub / Anomaly quests.")
-    imgui.text("Save Safety: ensure gu_sb_index_guard.lua (dry_run=false) is active; use backup saves for index >= 120.")
+    imgui.text("Save Safety: ensure gu_sb_index_guard.lua (dry_run=false) is active; use backup saves for custom entities (index >= 116).")
     imgui.text("Last: " .. tostring(STATE.last_msg))
     local c1, v1 = imgui.checkbox(string.format("Auto-Map %d MR Normal Hub Quests (M★1~M★3, opt-in)", #DEVIANTS), STATE.auto_mr)
     if c1 then STATE.auto_mr = v1; save_choice(); logline("auto_mr=" .. tostring(v1)) end

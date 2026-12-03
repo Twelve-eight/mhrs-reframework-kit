@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 // Static AST auditor for REFramework Lua scripts (clean-room zero-dependency Lua 5.3 AST).
-// Uses the bundled pure-ESM ./lua53-ast.mjs parser with zero external npm dependencies.
 // Catches known silent-failure and cross-quest crash patterns:
 //   1. SDK_HOOK_RETVAL_CHECK: `sdk.hook(...)` used in ANY value-consuming expression position (assignment, if/while
 //      condition, binary/logical expression, return, call arg) or `hook_ok(...)` (sdk.hook returns nil on success).
@@ -16,14 +15,17 @@
 //        - dead-branch guards including constant-folded always-false conditions (`1 == 2`, `0 ~= 0`, `not true`),
 //        - uncalled nested closures (`local function unused() return s:add_ref_permanent() end`),
 //        - unrelated-variable laundering (`other:add_ref_permanent()`).
-//   5. HOOK_LAZY_MANAGED_STRING: `sdk.create_managed_string(...)` reachable via intra-file call graph from any
-//      `sdk.hook(...)`, `pcall(sdk.hook, ...)`, or local hook-wrapper helper (`install(m, pre, post)` / `hook_method(...)`)
-//      callback (08-failure-modes.md #57: non-thread-safe static huge_string_data & worker-thread pool reclamation).
-//      Main-thread callbacks (`re.on_frame`, `re.on_draw_ui`, `re.on_script_reset`, `re.on_*application_entry`) are excluded.
+//   5. HOOK_LAZY_MANAGED_STRING: `sdk.create_managed_string(...)` reachable via intra-file call graph (including
+//      forward-referenced local functions, aliases, IIFEs, higher-order wrappers, and local `install(m, pre, post)`
+//      hook-wrappers) from any `sdk.hook(...)` or `pcall(sdk.hook, ...)` callback.
+//      Main-thread callbacks (`re.on_frame`, `re.on_draw_ui`, `re.on_script_reset`, `re.on_*application_entry`) are excluded
+//      except for deferred hooks registered inside them.
+//
+// Zero external dependencies, zero hardcoded paths.
 //
 // Usage:
-//   node tools/audit-lua-hooks.mjs --selftest
-//   node tools/audit-lua-hooks.mjs <file-or-dir> [...]
+//   node re-rise/audit/audit-lua-hooks.mjs --selftest
+//   node re-rise/audit/audit-lua-hooks.mjs <file-or-dir> [...]
 
 import fs from "node:fs";
 import path from "node:path";
@@ -77,49 +79,250 @@ function walkAst(node, visitor, parent = null) {
   }
 }
 
-function isSdkMember(node, name) {
-  return (
-    node &&
-    node.type === "MemberExpression" &&
-    node.indexer === "." &&
-    node.base &&
-    node.base.type === "Identifier" &&
-    node.base.name === "sdk" &&
-    node.identifier &&
-    node.identifier.name === name
-  );
+function getConstStringValue(node) {
+  if (!node) return null;
+  const lit = getStringLiteralValue(node);
+  if (lit !== null) return lit;
+  const ev = evalConstExpr(node);
+  return ev.known && typeof ev.value === "string" ? ev.value : null;
+}
+
+// Extracts { base, name, indexer } from MemberExpression (`obj.prop` / `obj:prop`)
+// or IndexExpression with a constant string key (`obj["prop"]`).
+function getMemberAccess(node) {
+  if (!node || typeof node !== "object") return null;
+  if (node.type === "MemberExpression" && node.base && node.identifier && node.identifier.type === "Identifier") {
+    return { base: node.base, name: node.identifier.name, indexer: node.indexer };
+  }
+  if (node.type === "IndexExpression" && node.base && node.index) {
+    const key = getConstStringValue(node.index);
+    if (key !== null) {
+      return { base: node.base, name: key, indexer: "[" };
+    }
+  }
+  return null;
+}
+
+function makeAliasCell(value, uninitialized = false) {
+  return { value, uninitialized };
+}
+
+function lookupSdkAlias(name, env) {
+  if (env && env.has(name)) {
+    const cell = env.get(name);
+    return cell ? cell.value : null;
+  }
+  if (name === "sdk") return { kind: "sdk" };
+  return null;
+}
+
+function resolveSdkBinding(rawNode, env) {
+  const node = unwrapGuardExpr(rawNode);
+  if (!node || typeof node !== "object") return null;
+  if (node.type === "Identifier") {
+    return lookupSdkAlias(node.name, env);
+  }
+  const mem = getMemberAccess(node);
+  if (mem && mem.indexer !== ":") {
+    const baseBinding = resolveSdkBinding(mem.base, env);
+    if (baseBinding && baseBinding.kind === "sdk") {
+      return { kind: "sdk_member", member: mem.name };
+    }
+  }
+  return null;
+}
+
+function getSdkMemberName(node, aliasEnvByNode = null) {
+  if (!node || typeof node !== "object") return null;
+  const env = aliasEnvByNode ? aliasEnvByNode.get(node) : null;
+  const binding = resolveSdkBinding(node, env);
+  return binding && binding.kind === "sdk_member" ? binding.member : null;
+}
+
+function isSdkMember(node, name, aliasEnvByNode = null) {
+  return getSdkMemberName(node, aliasEnvByNode) === name;
+}
+
+function buildAliasEnvs(ast) {
+  const aliasEnvByNode = new WeakMap();
+  const rootEnv = new Map();
+
+  function recordSubtree(node, env) {
+    if (!node || typeof node !== "object") return;
+    aliasEnvByNode.set(node, env);
+
+    if (node.type === "FunctionDeclaration") {
+      if (node.identifier) aliasEnvByNode.set(node.identifier, env);
+      const bodyEnv = new Map(env);
+      for (const p of node.parameters || []) {
+        if (p && p.type === "Identifier") {
+          aliasEnvByNode.set(p, bodyEnv);
+          bodyEnv.set(p.name, makeAliasCell(null, false));
+        }
+      }
+      walkStmts(node.body, bodyEnv);
+      return;
+    }
+
+    if (node.type === "DoStatement") {
+      walkStmts(node.body, new Map(env));
+      return;
+    }
+
+    if (node.type === "IfStatement") {
+      for (const cl of node.clauses || []) {
+        if (!cl) continue;
+        aliasEnvByNode.set(cl, env);
+        if (cl.condition) recordSubtree(cl.condition, env);
+        walkStmts(cl.body, new Map(env));
+      }
+      return;
+    }
+
+    if (node.type === "WhileStatement") {
+      if (node.condition) recordSubtree(node.condition, env);
+      walkStmts(node.body, new Map(env));
+      return;
+    }
+
+    if (node.type === "RepeatStatement") {
+      const bodyEnv = walkStmts(node.body, new Map(env));
+      if (node.condition) recordSubtree(node.condition, bodyEnv);
+      return;
+    }
+
+    if (node.type === "ForNumericStatement") {
+      if (node.start) recordSubtree(node.start, env);
+      if (node.end) recordSubtree(node.end, env);
+      if (node.step) recordSubtree(node.step, env);
+      const loopEnv = new Map(env);
+      if (node.variable && node.variable.type === "Identifier") {
+        aliasEnvByNode.set(node.variable, loopEnv);
+        loopEnv.set(node.variable.name, makeAliasCell(null, false));
+      }
+      walkStmts(node.body, loopEnv);
+      return;
+    }
+
+    if (node.type === "ForGenericStatement") {
+      for (const it of node.iterators || []) recordSubtree(it, env);
+      const loopEnv = new Map(env);
+      for (const v of node.variables || []) {
+        if (v && v.type === "Identifier") {
+          aliasEnvByNode.set(v, loopEnv);
+          loopEnv.set(v.name, makeAliasCell(null, false));
+        }
+      }
+      walkStmts(node.body, loopEnv);
+      return;
+    }
+
+    for (const key of Object.keys(node)) {
+      if (key === "loc" || key === "range") continue;
+      const child = node[key];
+      if (Array.isArray(child)) {
+        for (const c of child) {
+          if (c && typeof c === "object" && c.type) recordSubtree(c, env);
+        }
+      } else if (child && typeof child === "object" && child.type) {
+        recordSubtree(child, env);
+      }
+    }
+  }
+
+  function walkStmts(stmts, startEnv) {
+    let env = startEnv;
+    if (!Array.isArray(stmts)) return env;
+    for (const st of stmts) {
+      if (!st) continue;
+      if (st.type === "LocalStatement") {
+        aliasEnvByNode.set(st, env);
+        const vars = st.variables || [];
+        const inits = st.init || [];
+        const resolved = [];
+        for (let k = 0; k < inits.length; k++) {
+          recordSubtree(inits[k], env);
+          resolved.push(resolveSdkBinding(inits[k], env));
+        }
+        const nextEnv = new Map(env);
+        for (let k = 0; k < vars.length; k++) {
+          const v = vars[k];
+          if (v && v.type === "Identifier") {
+            aliasEnvByNode.set(v, nextEnv);
+            const hasInit = k < inits.length;
+            nextEnv.set(v.name, makeAliasCell(hasInit ? resolved[k] : null, !hasInit));
+          }
+        }
+        env = nextEnv;
+        continue;
+      }
+
+      if (st.type === "FunctionDeclaration" && st.identifier) {
+        if (st.identifier.type === "Identifier") {
+          const nextEnv = new Map(env);
+          nextEnv.set(st.identifier.name, makeAliasCell(null, false));
+          env = nextEnv;
+        }
+        recordSubtree(st, env);
+        continue;
+      }
+
+      if (st.type === "AssignmentStatement") {
+        aliasEnvByNode.set(st, env);
+        const vars = st.variables || [];
+        const inits = st.init || [];
+        const resolved = [];
+        for (let k = 0; k < inits.length; k++) {
+          recordSubtree(inits[k], env);
+          resolved.push(resolveSdkBinding(inits[k], env));
+        }
+        let nextEnv = env;
+        for (let k = 0; k < vars.length; k++) {
+          const v = vars[k];
+          if (!v) continue;
+          recordSubtree(v, env);
+          if (v.type === "Identifier") {
+            const val = k < inits.length ? resolved[k] : null;
+            const existing = env.get(v.name);
+            if (existing && existing.uninitialized) {
+              existing.value = val;
+              existing.uninitialized = false;
+            } else {
+              if (nextEnv === env) nextEnv = new Map(env);
+              nextEnv.set(v.name, makeAliasCell(val, false));
+            }
+          }
+        }
+        env = nextEnv;
+        continue;
+      }
+
+      recordSubtree(st, env);
+    }
+    return env;
+  }
+
+  aliasEnvByNode.set(ast, rootEnv);
+  walkStmts(ast.body, rootEnv);
+  return aliasEnvByNode;
 }
 
 function isReMainThreadCall(node) {
-  return (
-    node &&
-    node.type === "CallExpression" &&
-    node.base &&
-    node.base.type === "MemberExpression" &&
-    node.base.indexer === "." &&
-    node.base.base &&
-    node.base.base.type === "Identifier" &&
-    node.base.base.name === "re" &&
-    node.base.identifier &&
-    MAIN_THREAD_RE_CALLBACKS.has(node.base.identifier.name)
+  if (!node || node.type !== "CallExpression") return false;
+  const mem = getMemberAccess(node.base);
+  return Boolean(
+    mem &&
+    mem.indexer !== ":" &&
+    mem.base.type === "Identifier" &&
+    mem.base.name === "re" &&
+    MAIN_THREAD_RE_CALLBACKS.has(mem.name)
   );
 }
 
-function getAllocKind(node) {
+function getAllocKind(node, aliasEnvByNode = null) {
   if (!node || node.type !== "CallExpression") return null;
-  if (
-    node.base &&
-    node.base.type === "MemberExpression" &&
-    node.base.indexer === "." &&
-    node.base.base &&
-    node.base.base.type === "Identifier" &&
-    node.base.base.name === "sdk" &&
-    node.base.identifier &&
-    ALLOC_METHODS.has(node.base.identifier.name)
-  ) {
-    return node.base.identifier.name;
-  }
-  return null;
+  const member = getSdkMemberName(node.base, aliasEnvByNode);
+  return member && ALLOC_METHODS.has(member) ? member : null;
 }
 
 function isMethodCallOnVar(node, varName, methodName) {
@@ -267,7 +470,7 @@ function exprIsAlwaysFalsy(n) {
   return r.known && isLuaFalsyValue(r.value);
 }
 
-// Strip outer null-guard wrappers such as `sdk and sdk.create_instance and safe(...) or nil` (Adv9).
+// Strip outer null-guard wrappers such as `sdk and sdk.create_instance and safe(...) or nil`.
 function unwrapGuardExpr(expr) {
   let cur = expr;
   while (cur && cur.type === "LogicalExpression") {
@@ -285,7 +488,7 @@ function unwrapGuardExpr(expr) {
   return cur;
 }
 
-function isDirectPermChain(node) {
+function isDirectPermChain(node, aliasEnvByNode = null) {
   if (!node || node.type !== "CallExpression") return null;
   if (
     node.base &&
@@ -295,24 +498,24 @@ function isDirectPermChain(node) {
     node.base.identifier.name === "add_ref_permanent"
   ) {
     const inner = node.base.base;
-    const directKind = getAllocKind(inner);
+    const directKind = getAllocKind(inner, aliasEnvByNode);
     if (directKind) return { allocNode: inner, allocKind: directKind };
-    const wrapped = unwrapSafeOrPcallAlloc(inner);
+    const wrapped = unwrapSafeOrPcallAlloc(inner, aliasEnvByNode);
     if (wrapped && wrapped.varOffset === 0) return wrapped;
   }
   return null;
 }
 
-function unwrapSafeOrPcallAlloc(rawExpr) {
+function unwrapSafeOrPcallAlloc(rawExpr, aliasEnvByNode = null) {
   const expr = unwrapGuardExpr(rawExpr);
   if (!expr || expr.type !== "CallExpression") return null;
 
-  const chained = isDirectPermChain(expr);
+  const chained = isDirectPermChain(expr, aliasEnvByNode);
   if (chained) {
     return { allocNode: chained.allocNode, allocKind: chained.allocKind, varOffset: 0, alreadyPermChained: true };
   }
 
-  const directKind = getAllocKind(expr);
+  const directKind = getAllocKind(expr, aliasEnvByNode);
   if (directKind) return { allocNode: expr, allocKind: directKind, varOffset: 0 };
 
   if (expr.base && expr.base.type === "Identifier" && (expr.base.name === "safe" || expr.base.name === "pcall")) {
@@ -320,27 +523,19 @@ function unwrapSafeOrPcallAlloc(rawExpr) {
     const args = expr.arguments || [];
     if (args.length >= 1) {
       const a0 = args[0];
-      // safe(sdk.create_managed_string, text)
-      if (
-        a0 &&
-        a0.type === "MemberExpression" &&
-        a0.indexer === "." &&
-        a0.base &&
-        a0.base.type === "Identifier" &&
-        a0.base.name === "sdk" &&
-        a0.identifier &&
-        ALLOC_METHODS.has(a0.identifier.name)
-      ) {
-        return { allocNode: expr, allocKind: a0.identifier.name, varOffset };
+      // safe(sdk.create_managed_string, text) / safe(sdk["create_managed_string"], text) / safe(cms, text)
+      const a0Member = getSdkMemberName(a0, aliasEnvByNode);
+      if (a0Member && ALLOC_METHODS.has(a0Member)) {
+        return { allocNode: expr, allocKind: a0Member, varOffset };
       }
-      // safe(function() ... return sdk.create_managed_string(text) end) (single or multi-statement body; R3_Adv11)
+      // safe(function() ... return sdk.create_managed_string(text) end)
       if (isAnonFn(a0) && Array.isArray(a0.body) && a0.body.length >= 1) {
         const ret = a0.body[a0.body.length - 1];
         if (ret && ret.type === "ReturnStatement" && Array.isArray(ret.arguments) && ret.arguments.length >= 1) {
           const retArg = unwrapGuardExpr(ret.arguments[0]);
-          const k = getAllocKind(retArg);
+          const k = getAllocKind(retArg, aliasEnvByNode);
           if (k) return { allocNode: retArg, allocKind: k, varOffset };
-          const permChained = isDirectPermChain(retArg);
+          const permChained = isDirectPermChain(retArg, aliasEnvByNode);
           if (permChained) {
             return { allocNode: permChained.allocNode, allocKind: permChained.allocKind, varOffset, alreadyPermChained: true };
           }
@@ -351,7 +546,7 @@ function unwrapSafeOrPcallAlloc(rawExpr) {
   return null;
 }
 
-// Walk an expression without descending into arbitrary FunctionDeclarations (Adv6);
+// Walk an expression without descending into arbitrary FunctionDeclarations;
 // ONLY allows descending into an anonymous FunctionDeclaration passed directly as arg0 of safe/pcall/xpcall.
 function walkExprNoArbitraryFns(node, visitor) {
   if (!node || typeof node !== "object") return;
@@ -438,38 +633,34 @@ const READ_ONLY_INSPECTION_FNS = new Set([
   "log_error",
 ]);
 
-function isReadOnlyInspectionCall(node) {
+function isReadOnlyInspectionCall(node, aliasEnvByNode = null) {
   if (!node || node.type !== "CallExpression" || !node.base) return false;
+  if (isSdkMember(node.base, "is_managed_object", aliasEnvByNode)) return true;
   if (node.base.type === "Identifier") {
     return READ_ONLY_INSPECTION_FNS.has(node.base.name);
   }
-  if (node.base.type === "MemberExpression" && node.base.indexer === "." &&
-      node.base.base && node.base.base.type === "Identifier" && node.base.identifier) {
-    const b = node.base.base.name;
-    const m = node.base.identifier.name;
+  const mem = getMemberAccess(node.base);
+  if (mem && mem.indexer !== ":" && mem.base.type === "Identifier") {
+    const b = mem.base.name;
+    const m = mem.name;
     if (b === "log") return true;
     if (b === "string" && m === "format") return true;
-    if (b === "sdk" && m === "is_managed_object") return true;
   }
   return false;
 }
 
-function isDangerousEscapeCall(node) {
+function isDangerousEscapeCall(node, aliasEnvByNode = null) {
   if (!node || node.type !== "CallExpression" || !node.base) return false;
-  // Method calls `obj:set_field(..., s)`, `dict:call("Add", k, s)`, `arr:set_element(i, s)` pass `s` into engine/collections
+  if (isSdkMember(node.base, "to_ptr", aliasEnvByNode)) return true;
   if (node.base.type === "MemberExpression" && node.base.indexer === ":") {
     return true;
   }
-  // `sdk.to_ptr(s)`, `table.insert(t, s)`, `rawset(t, k, s)`
   if (node.base.type === "Identifier" && node.base.name === "rawset") {
     return true;
   }
-  if (node.base.type === "MemberExpression" && node.base.indexer === "." &&
-      node.base.base && node.base.base.type === "Identifier" && node.base.identifier) {
-    const b = node.base.base.name;
-    const m = node.base.identifier.name;
-    if (b === "sdk" && m === "to_ptr") return true;
-    if (b === "table" && m === "insert") return true;
+  const mem = getMemberAccess(node.base);
+  if (mem && mem.indexer !== ":" && mem.base.type === "Identifier") {
+    if (mem.base.name === "table" && mem.name === "insert") return true;
   }
   return false;
 }
@@ -492,25 +683,24 @@ function isSafeDirectPermCall(node, varName) {
   );
 }
 
-// Check whether evaluating `expr` can leak an unpinned reference from `aliasSet` (R3_Adv8 / R3_Adv9 / R3_Adv10).
-function exprEscapesUnpinned(expr, aliasSet) {
+function exprEscapesUnpinned(expr, aliasSet, aliasEnvByNode = null) {
   if (!expr || aliasSet.size === 0) return false;
   switch (expr.type) {
     case "Identifier":
       return aliasSet.has(expr.name);
     case "LogicalExpression":
       if (expr.operator === "and") {
-        return exprEscapesUnpinned(expr.right, aliasSet);
+        return exprEscapesUnpinned(expr.right, aliasSet, aliasEnvByNode);
       }
       if (expr.operator === "or") {
-        return exprEscapesUnpinned(expr.left, aliasSet) || exprEscapesUnpinned(expr.right, aliasSet);
+        return exprEscapesUnpinned(expr.left, aliasSet, aliasEnvByNode) || exprEscapesUnpinned(expr.right, aliasSet, aliasEnvByNode);
       }
       return false;
     case "BinaryExpression":
     case "UnaryExpression":
       return false;
     case "TableConstructorExpression":
-      return (expr.fields || []).some((f) => f && exprEscapesUnpinned(f.value, aliasSet));
+      return (expr.fields || []).some((f) => f && exprEscapesUnpinned(f.value, aliasSet, aliasEnvByNode));
     case "CallExpression": {
       if (
         expr.base &&
@@ -521,26 +711,22 @@ function exprEscapesUnpinned(expr, aliasSet) {
       ) {
         return false;
       }
-      if (isReadOnlyInspectionCall(expr)) return false;
-      return (expr.arguments || []).some((a) => exprEscapesUnpinned(a, aliasSet));
+      if (isReadOnlyInspectionCall(expr, aliasEnvByNode)) return false;
+      return (expr.arguments || []).some((a) => exprEscapesUnpinned(a, aliasSet, aliasEnvByNode));
     }
     default:
       return false;
   }
 }
 
-// Verify whether safe(...)/pcall(...) actually returns ONLY the :add_ref_permanent() result (or nil)
-// and has NO branch returning unpinned `varName` (Adv4 + R3_Adv10).
 function safeCallReturnsPerm(callNode, varName) {
   if (!isSafeOrPcallCall(callNode)) return false;
   const args = callNode.arguments || [];
   if (args.length === 0) return false;
   const a0 = args[0];
-  // Form 1: safe(s.add_ref_permanent, s) / pcall(s.add_ref_permanent, s)
   if (isSafeDirectPermCall(callNode, varName)) {
     return true;
   }
-  // Form 2: safe(function() ... return s:add_ref_permanent() end)
   if (!isAnonFn(a0)) return false;
   const localPermHolders = new Set();
   const localUnpinned = new Set([varName]);
@@ -597,10 +783,10 @@ function safeCallReturnsPerm(callNode, varName) {
 }
 
 // ---------------------------------------------------------------------------
-// Rule 4 bound-allocation dataflow analyzer (seals M4 + M5 + Adv3/4/5/6/9 + R3_Adv8/9/10)
+// Rule 4 bound-allocation dataflow analyzer
 // ---------------------------------------------------------------------------
 
-function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines, fileLabel, issues) {
+function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines, fileLabel, issues, aliasEnvByNode = null) {
   let hasPermRef = false;
   let hasWeakAddRef = false;
   let hasSilentOrFallback = false;
@@ -610,10 +796,11 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
   let varIsPinned = false;
   const pinnedVars = new Set();
   const unpinnedAliases = new Set([varName]);
+  const localDecls = new Set([varName]);
 
   function scanExpr(node, inDeadBranch, inSafeClosure, inReadOnlyCtx = false) {
     if (!node || typeof node !== "object") return;
-    if (node.type === "FunctionDeclaration") return; // Adv6: never descend into arbitrary closures
+    if (node.type === "FunctionDeclaration") return;
 
     if (node.type === "LogicalExpression") {
       if (node.operator === "and") {
@@ -622,7 +809,6 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
         return;
       }
       if (node.operator === "or") {
-        // M4 + Adv3 + R3_Adv8: reject `safe(... s:add_ref_permanent() ...) or s`, `pinned or s`, and `pinned or raw_alias`
         if (
           node.right &&
           node.right.type === "Identifier" &&
@@ -674,14 +860,13 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
         if (i === 0 && isAnonFn(a)) {
-          // Adv6: ONLY descend into anonymous FunctionDeclaration directly passed to safe()/pcall()/xpcall()
           for (const sub of a.body || []) {
             scanSafeInnerStmt(sub, inDeadBranch);
           }
         } else {
           if (i >= 1 && !inDeadBranch && !varIsPinned && !inReadOnlyCtx &&
-              (hasPermRef || isDangerousEscapeCall({ type: "CallExpression", base: args[0], arguments: args.slice(1) })) &&
-              exprEscapesUnpinned(a, unpinnedAliases)) {
+              (hasPermRef || isDangerousEscapeCall({ type: "CallExpression", base: args[0], arguments: args.slice(1) }, aliasEnvByNode)) &&
+              exprEscapesUnpinned(a, unpinnedAliases, aliasEnvByNode)) {
             hasUnpinnedEscape = true;
           }
           scanExpr(a, inDeadBranch, true, inReadOnlyCtx);
@@ -690,18 +875,14 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
       return;
     }
 
-    // R3_Adv9: unpinned `varName` (or alias) passed as argument to:
-    //  - ANY method call (`obj:set_field(..., s)`, `dict:call("Add", k, s)`), `sdk.to_ptr(s)`, `table.insert(t, s)`, `rawset`, OR
-    //  - ANY non-read-only function call AFTER `:add_ref_permanent()` has already produced a pinned var (`hasPermRef && !varIsPinned`).
-    // Pre-pin local inspection calls (e.g. `obj_type(u)`, `count_ok(u, t)`) and read-only log/format contexts remain allowed.
     if (node.type === "CallExpression") {
-      const roCall = isReadOnlyInspectionCall(node);
+      const roCall = isReadOnlyInspectionCall(node, aliasEnvByNode);
       const nextRo = inReadOnlyCtx || roCall;
       if (!inDeadBranch && !varIsPinned && !roCall) {
-        const checkArgs = isDangerousEscapeCall(node) || (hasPermRef && !inReadOnlyCtx);
+        const checkArgs = isDangerousEscapeCall(node, aliasEnvByNode) || (hasPermRef && !inReadOnlyCtx);
         if (checkArgs) {
           for (const a of node.arguments || []) {
-            if (exprEscapesUnpinned(a, unpinnedAliases)) {
+            if (exprEscapesUnpinned(a, unpinnedAliases, aliasEnvByNode)) {
               hasUnpinnedEscape = true;
             }
           }
@@ -775,7 +956,7 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
 
   function scanStmt(st, inDeadBranch) {
     if (!st || typeof st !== "object") return;
-    if (st.type === "FunctionDeclaration") return; // Adv6: never descend into named local functions
+    if (st.type === "FunctionDeclaration") return;
 
     if (st.type === "IfStatement") {
       const savedPinned = varIsPinned;
@@ -807,7 +988,6 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
       if (st.condition) scanExpr(st.condition, inDeadBranch, false);
       const savedPinned = varIsPinned;
       for (const sub of st.body || []) scanStmt(sub, loopDead);
-      // Loops may execute 0 times (except DoStatement/RepeatStatement)
       if (st.type === "WhileStatement" || st.type === "ForNumericStatement" || st.type === "ForGenericStatement") {
         varIsPinned = savedPinned;
       }
@@ -817,7 +997,6 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
     if (st.type === "CallStatement") {
       const expr = st.expression;
       if (isSafeOrPcallCall(expr) && containsPermCallOn(expr, varName)) {
-        // Adv4: safe(function() s:add_ref_permanent() end) as standalone statement discards return/error!
         if (inDeadBranch) hasDeadGuardPerm = true;
         else hasDiscardedSafePerm = true;
         scanExpr(expr, inDeadBranch, true);
@@ -830,6 +1009,11 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
     if (st.type === "LocalStatement" || st.type === "AssignmentStatement") {
       const vars = st.variables || [];
       const inits = st.init || [];
+      if (st.type === "LocalStatement") {
+        for (const v of vars) {
+          if (v && v.type === "Identifier") localDecls.add(v.name);
+        }
+      }
       for (let k = 0; k < inits.length; k++) {
         const rhs = inits[k];
         const lhs = vars[k];
@@ -855,27 +1039,29 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
 
         scanExpr(rhs, inDeadBranch, false);
 
-        // `s = pinned` promotes `s` to pinned
         if (!inDeadBranch && lhs && lhs.type === "Identifier" && lhs.name === varName &&
             rhs.type === "Identifier" && pinnedVars.has(rhs.name)) {
           varIsPinned = true;
         }
 
-        // Adv3c + R3_Adv8: overwriting a pinned variable with raw unpinned `varName` (or alias)
         if (!inDeadBranch && !varIsPinned && lhs && lhs.type === "Identifier" && pinnedVars.has(lhs.name) &&
             rhs.type === "Identifier" && unpinnedAliases.has(rhs.name)) {
           hasSilentOrFallback = true;
         }
 
-        // R3_Adv8: track unpinned variable alias (`local raw = s`)
         if (!inDeadBranch && !varIsPinned && lhs && lhs.type === "Identifier" && !pinnedVars.has(lhs.name) &&
             rhs.type === "Identifier" && unpinnedAliases.has(rhs.name)) {
           unpinnedAliases.add(lhs.name);
         }
 
-        // Adv4 + R3_Adv9: storing unpinned `varName` (or alias / derived expr) into table/member (e.g. `CACHE[k] = s`)
         if (!inDeadBranch && !varIsPinned && lhs &&
             (lhs.type === "MemberExpression" || lhs.type === "IndexExpression") &&
+            exprEscapesUnpinned(rhs, unpinnedAliases)) {
+          hasUnpinnedEscape = true;
+        }
+
+        if (!inDeadBranch && !varIsPinned && st.type === "AssignmentStatement" && lhs &&
+            lhs.type === "Identifier" && !localDecls.has(lhs.name) &&
             exprEscapesUnpinned(rhs, unpinnedAliases)) {
           hasUnpinnedEscape = true;
         }
@@ -899,7 +1085,6 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
           continue;
         }
         scanExpr(arg, inDeadBranch, false);
-        // Adv3/Adv4/R3_Adv8/R3_Adv9: returning raw unpinned `varName` (or alias / `sdk.to_ptr(s)` / `{ s }` / `pinned or raw`)
         if (!inDeadBranch && !varIsPinned && exprEscapesUnpinned(arg, unpinnedAliases)) {
           hasUnpinnedEscape = true;
         }
@@ -920,7 +1105,7 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
       const idxInVars = (st.variables || []).findIndex((v) => v.type === "Identifier" && v.name === varName);
       if (idxInVars !== -1) {
         const rhs = (st.init || [])[idxInVars];
-        if (rhs && unwrapSafeOrPcallAlloc(rhs)) break;
+        if (rhs && unwrapSafeOrPcallAlloc(rhs, aliasEnvByNode)) break;
       }
     }
     scanStmt(st, false);
@@ -953,14 +1138,9 @@ function inspectBoundAlloc(stmts, startIdx, varName, allocNode, allocKind, lines
 function getCalleeName(node) {
   if (!node) return null;
   if (node.type === "Identifier") return node.name;
-  if (
-    node.type === "MemberExpression" &&
-    node.base &&
-    node.base.type === "Identifier" &&
-    node.identifier &&
-    node.identifier.type === "Identifier"
-  ) {
-    return `${node.base.name}.${node.identifier.name}`;
+  const mem = getMemberAccess(node);
+  if (mem && mem.base && mem.base.type === "Identifier") {
+    return `${mem.base.name}.${mem.name}`;
   }
   return null;
 }
@@ -973,8 +1153,8 @@ function getFnDeclName(fnNode) {
 function makeScope(parent) {
   return {
     parent,
-    locals: new Set(),       // locally declared variable names in this scope
-    fns: new Map(),          // fnKey -> FunctionDeclaration[]
+    locals: new Set(),
+    fns: new Map(),
   };
 }
 
@@ -994,7 +1174,6 @@ function resolveFnInScope(scope, key) {
   while (cur) {
     const fns = cur.fns.get(key);
     if (fns && fns.length > 0) return fns;
-    // If shadowed by a non-function local/param in this scope (e.g., parameter `pre`), stop resolving outer fns
     if (cur.locals.has(key)) return [];
     cur = cur.parent;
   }
@@ -1010,9 +1189,9 @@ function findDeclaringScope(scope, name, rootScope) {
   return rootScope;
 }
 
-function buildScopesAndCallGraph(ast) {
+function buildScopesAndCallGraph(ast, aliasEnvByNode) {
   const rootScope = makeScope(null);
-  const fnMeta = new Map(); // FunctionDeclaration -> { name, scope, bodyScope, params, directCalls, callSites, invokedParamIdxs, allocStringNodes }
+  const fnMeta = new Map();
   const blockScopeByNode = new WeakMap();
   const allFnNodes = [];
 
@@ -1046,10 +1225,8 @@ function buildScopesAndCallGraph(ast) {
     return meta;
   }
 
-  // First pass: index all function declarations and lexical scopes
   function indexBlock(stmts, scope) {
     if (!Array.isArray(stmts)) return;
-    // Pre-declare locals/functions in block so mutually/forward-referenced locals bind properly
     for (const st of stmts) {
       if (!st) continue;
       if (st.type === "LocalStatement") {
@@ -1092,7 +1269,6 @@ function buildScopesAndCallGraph(ast) {
           indexBlock(init.body, meta.bodyScope);
           continue;
         }
-        // Table literal `M = { f = function() ... end }`
         if (init && init.type === "TableConstructorExpression" && v && v.type === "Identifier") {
           for (const f of init.fields || []) {
             if (f && f.type === "TableKeyString" && f.key && f.key.type === "Identifier" &&
@@ -1106,7 +1282,6 @@ function buildScopesAndCallGraph(ast) {
           }
           continue;
         }
-        // Function alias binding: `local fn_alias = lazy_helper` (R3_Adv7)
         if (init && (init.type === "Identifier" || init.type === "MemberExpression") && vName) {
           const rhsKey = getCalleeName(init);
           if (rhsKey) {
@@ -1172,33 +1347,25 @@ function buildScopesAndCallGraph(ast) {
 
   indexBlock(ast.body, rootScope);
 
-  // Second pass: collect direct calls and sdk.create_managed_string calls per FunctionDeclaration
   function collectFnActivity(ownerMeta, node, scope) {
     if (!node || typeof node !== "object") return;
-
-    // Never traverse into main-thread re.on_frame / on_draw_ui / etc. registrations
     if (isReMainThreadCall(node)) return;
 
     if (node.type === "FunctionDeclaration") {
-      // Do NOT step into named inner functions as immediate activity; they are reached only if called!
-      if (node.identifier) return;
-      // Anonymous closures passed to safe/pcall/xpcall/guarded/guarded_call are handled at the CallExpression;
-      // anonymous closures elsewhere (e.g., returned or assigned) are not immediately executed.
       return;
     }
 
     if (node.type === "CallExpression") {
-      const allocKind = getAllocKind(node);
+      const allocKind = getAllocKind(node, aliasEnvByNode);
       if (allocKind === "create_managed_string") {
         ownerMeta.allocStringNodes.push(node);
       }
 
       const calleeKey = getCalleeName(node.base);
       const args = node.arguments || [];
-      if (isSafeOrPcallCall(node) && args.length >= 1 && isSdkMember(args[0], "create_managed_string")) {
+      if (isSafeOrPcallCall(node) && args.length >= 1 && isSdkMember(args[0], "create_managed_string", aliasEnvByNode)) {
         ownerMeta.allocStringNodes.push(node);
       }
-      // R3_Adv5: Immediately-invoked function expression `(function() ... end)(...)`
       if (isAnonFn(node.base)) {
         const subMeta = fnMeta.get(node.base);
         const subScope = subMeta ? subMeta.bodyScope : scope;
@@ -1213,7 +1380,6 @@ function buildScopesAndCallGraph(ast) {
         }
       }
 
-      // Track indirect invocations via safe(fn, ...), pcall(fn, ...), xpcall(fn, ...), guarded(where, fn), guarded_call(g, fn)
       if (node.base && node.base.type === "Identifier") {
         const bname = node.base.name;
         if (SAFE_CALL_WRAPPERS.has(bname) && args.length >= 1) {
@@ -1246,7 +1412,6 @@ function buildScopesAndCallGraph(ast) {
       }
     }
 
-    // Descend preserving lexical scopes for blocks
     if (node.type === "LocalStatement" || node.type === "AssignmentStatement") {
       for (const init of node.init || []) {
         if (init && init.type !== "FunctionDeclaration") collectFnActivity(ownerMeta, init, scope);
@@ -1302,7 +1467,7 @@ function buildScopesAndCallGraph(ast) {
     }
   }
 
-  // Pass 2.5 (R3_Adv6): discover higher-order call wrappers (e.g., `local function try_run(fn) return pcall(fn) end`)
+  // Pass 2.5: discover higher-order call wrappers (e.g., `local function try_run(fn) return pcall(fn) end`)
   for (let iter = 0; iter < 4; iter++) {
     let changed = false;
     for (const fnNode of allFnNodes) {
@@ -1331,8 +1496,6 @@ function buildScopesAndCallGraph(ast) {
     if (!changed) break;
   }
 
-  // Helper: check which parameter indices of `wrapperMeta` are forwarded into a hook callback expression `cbExpr`
-  // Resolves both direct params, inline closures, and locally bound wrapper closures `local wrap_pre = function(...)` (R3_Adv3/Adv4).
   function paramIndicesUsedAsCallback(wrapperMeta, cbExpr, scope = wrapperMeta.bodyScope, visited = new Set()) {
     const indices = new Set();
     if (!cbExpr || wrapperMeta.params.length === 0) return indices;
@@ -1355,7 +1518,6 @@ function buildScopesAndCallGraph(ast) {
     if (cbExpr.type === "FunctionDeclaration") {
       if (visited.has(cbExpr)) return indices;
       visited.add(cbExpr);
-      // e.g. `function(args) pcall(pre, args) end` or `function(retval) return post(retval) end`
       const cbMeta = fnMeta.get(cbExpr);
       if (cbMeta) {
         for (const call of cbMeta.directCalls) {
@@ -1376,22 +1538,17 @@ function buildScopesAndCallGraph(ast) {
     return indices;
   }
 
-  // Third pass: fixed-point discovery of local hook-wrapper functions (e.g., `install(type, method, pre, post)` -> `sdk.hook`)
-  // Map<FunctionDeclaration, { preIdxs: Set<number>, postIdxs: Set<number> }>
   const wrapperInfoByFn = new Map();
 
   function getCallHookArgs(callNode, scope) {
     if (!callNode || callNode.type !== "CallExpression") return null;
     const args = callNode.arguments || [];
-    // Direct sdk.hook(m, pre, post)
-    if (isSdkMember(callNode.base, "hook")) {
+    if (isSdkMember(callNode.base, "hook", aliasEnvByNode)) {
       return { preArg: args[1] || null, postArg: args[2] || null };
     }
-    // pcall(sdk.hook, m, pre, post) / safe(sdk.hook, m, pre, post)
-    if (isSafeOrPcallCall(callNode) && args.length >= 2 && isSdkMember(args[0], "hook")) {
+    if (isSafeOrPcallCall(callNode) && args.length >= 2 && isSdkMember(args[0], "hook", aliasEnvByNode)) {
       return { preArg: args[2] || null, postArg: args[3] || null };
     }
-    // Wrapper call: `install(...)` or `pcall(install, ...)`
     let targetKey = getCalleeName(callNode.base);
     let callArgs = args;
     if (isSafeOrPcallCall(callNode) && args.length >= 1) {
@@ -1466,7 +1623,6 @@ function buildScopesAndCallGraph(ast) {
     if (!changed) break;
   }
 
-  // Fourth pass: collect ALL hook callback root FunctionDeclarations (pre + post) across the entire AST
   const hookRootFns = new Set();
   const postHookCallbackNodes = new WeakSet();
 
@@ -1485,11 +1641,9 @@ function buildScopesAndCallGraph(ast) {
       }
       return;
     }
-    // Callback factory call e.g. `pcall(sdk.hook, m, make_pre(t))`
     if (argExpr.type === "CallExpression") {
       const key = getCalleeName(argExpr.base);
       for (const f of resolveFnInScope(scope, key)) {
-        // Check any returned anonymous FunctionDeclaration inside the factory
         walkAst(f, (sub) => {
           if (sub.type === "ReturnStatement") {
             const r0 = (sub.arguments || [])[0];
@@ -1505,13 +1659,8 @@ function buildScopesAndCallGraph(ast) {
 
   function collectRootsInNode(node, scope) {
     if (!node || typeof node !== "object") return;
-    // R3_Adv1/Adv2: do NOT skip `isReMainThreadCall(node)` here so deferred `sdk.hook` / `install(...)`
-    // registered inside `re.on_frame` / `re.on_*` are still audited under Rule 5 and Rule 3!
-
     if (node.type === "FunctionDeclaration") {
       const meta = fnMeta.get(node);
-      // Do not treat the wrapper's internal `pcall(sdk.hook, m, function(args) pcall(pre, args) end)` as a root
-      // for the wrapper's own parameter, EXCEPT any direct calls the wrapper closure itself makes!
       const nextScope = meta ? meta.bodyScope : scope;
       for (const st of node.body || []) collectRootsInNode(st, nextScope);
       return;
@@ -1540,9 +1689,7 @@ function buildScopesAndCallGraph(ast) {
   }
   collectRootsInNode(ast, rootScope);
 
-  // Fifth pass: BFS reachability from all hookRootFns over intra-file call graph
-  // Track shortest path from a hook root to each reachable FunctionDeclaration for crystal-clear diagnostics!
-  const reachableFromHook = new Map(); // FunctionDeclaration -> string[] (call chain)
+  const reachableFromHook = new Map();
   const queue = [];
   for (const rootFn of hookRootFns) {
     const meta = fnMeta.get(rootFn);
@@ -1569,7 +1716,6 @@ function buildScopesAndCallGraph(ast) {
         enqueueReachable(targetFn, curPath, call.key);
       }
     }
-    // R3_Adv6: higher-order helper calls (e.g., `try_run(function() ... end)`)
     for (const cs of meta.callSites) {
       for (const targetFn of resolveFnInScope(cs.scope, cs.key)) {
         const tMeta = fnMeta.get(targetFn);
@@ -1601,18 +1747,17 @@ function auditAst(fileLabel, text, lines) {
   const ast = parseLua(text);
   const issues = [];
   const handledAllocNodes = new WeakSet();
+  const aliasEnvByNode = buildAliasEnvs(ast);
 
-  // Pass 1: inline :add_ref_permanent() chains + scope/call-graph/hook-wrapper analysis (Rules 3 & 5)
   walkAst(ast, (node) => {
     if (node.type === "CallExpression") {
-      const chained = isDirectPermChain(node);
+      const chained = isDirectPermChain(node, aliasEnvByNode);
       if (chained) handledAllocNodes.add(chained.allocNode);
     }
   });
 
-  const { fnMeta, reachableFromHook, postHookCallbackNodes } = buildScopesAndCallGraph(ast);
+  const { fnMeta, reachableFromHook, postHookCallbackNodes } = buildScopesAndCallGraph(ast, aliasEnvByNode);
 
-  // Emit Rule 5 issues for every sdk.create_managed_string reachable from any hook callback (including wrappers + helpers)
   const reportedHookAllocNodes = new WeakSet();
   for (const [fnNode, chain] of reachableFromHook.entries()) {
     const meta = fnMeta.get(fnNode);
@@ -1627,12 +1772,11 @@ function auditAst(fileLabel, text, lines) {
         file: fileLabel,
         line,
         rule: "HOOK_LAZY_MANAGED_STRING",
-        detail: `sdk.create_managed_string() must NOT be called from sdk.hook() callback${via} (prewarm on main thread instead; 08-failure-modes #57): ${trimmed}`,
+        detail: `sdk.create_managed_string() must NOT be called from sdk.hook() callback${via} (prewarm on main thread instead): ${trimmed}`,
       });
     }
   }
 
-  // Pass 2: walk statement lists for Rule 4 bound allocations
   function visitStmtList(stmts) {
     if (!Array.isArray(stmts)) return;
     for (let i = 0; i < stmts.length; i++) {
@@ -1644,7 +1788,7 @@ function auditAst(fileLabel, text, lines) {
         const inits = st.init || [];
         for (let k = 0; k < inits.length; k++) {
           const rhs = inits[k];
-          const wrapped = unwrapSafeOrPcallAlloc(rhs);
+          const wrapped = unwrapSafeOrPcallAlloc(rhs, aliasEnvByNode);
           if (wrapped) {
             if (wrapped.alreadyPermChained) {
               handledAllocNodes.add(wrapped.allocNode);
@@ -1652,7 +1796,7 @@ function auditAst(fileLabel, text, lines) {
               const targetVar = vars[k + wrapped.varOffset];
               if (targetVar && targetVar.type === "Identifier") {
                 handledAllocNodes.add(wrapped.allocNode);
-                inspectBoundAlloc(stmts, i, targetVar.name, wrapped.allocNode, wrapped.allocKind, lines, fileLabel, issues);
+                inspectBoundAlloc(stmts, i, targetVar.name, wrapped.allocNode, wrapped.allocKind, lines, fileLabel, issues, aliasEnvByNode);
               }
             }
           }
@@ -1680,16 +1824,15 @@ function auditAst(fileLabel, text, lines) {
   }
   visitStmtList(ast.body);
 
-  // Pass 3: full AST walk for Rules 1 (sdk.hook retval used / hook_ok), 2, 3 (post-hook 1st param), and 4 (unbound)
   function isToManagedObjectExpr(rawExpr, allowPcall) {
     const expr = unwrapGuardExpr(rawExpr);
     if (!expr || expr.type !== "CallExpression") return false;
-    if (isSdkMember(expr.base, "to_managed_object")) return true;
+    if (isSdkMember(expr.base, "to_managed_object", aliasEnvByNode)) return true;
     if (isSafeOrPcallCall(expr)) {
       const isPcall = expr.base.name === "pcall" || expr.base.name === "xpcall";
       if (isPcall && !allowPcall) return false;
       const args = expr.arguments || [];
-      if (args.length >= 1 && isSdkMember(args[0], "to_managed_object")) return true;
+      if (args.length >= 1 && isSdkMember(args[0], "to_managed_object", aliasEnvByNode)) return true;
       if (args.length >= 1 && isAnonFn(args[0]) && Array.isArray(args[0].body) && args[0].body.length >= 1) {
         const last = args[0].body[args[0].body.length - 1];
         if (last && last.type === "ReturnStatement" && last.arguments && last.arguments[0]) {
@@ -1705,7 +1848,6 @@ function auditAst(fileLabel, text, lines) {
     for (const st of stmts || []) {
       if (!st) continue;
       walkWithContext(st, parentNode, curRaw);
-      // If a local statement re-declares a variable with the same name as a raw retval param, stop tracking it as raw
       if (st.type === "LocalStatement") {
         for (const v of st.variables || []) {
           if (v && v.type === "Identifier" && curRaw.has(v.name)) {
@@ -1714,7 +1856,6 @@ function auditAst(fileLabel, text, lines) {
           }
         }
       }
-      // R3_Adv12: if a raw post-hook parameter is reassigned from `sdk.to_managed_object(...)`, stop tracking it as raw
       if (st.type === "AssignmentStatement") {
         const vars = st.variables || [];
         const inits = st.init || [];
@@ -1748,7 +1889,6 @@ function auditAst(fileLabel, text, lines) {
       for (const p of params) {
         if (p && p.type === "Identifier") nextRaw.delete(p.name);
       }
-      // Always track literal `retval` parameter name, plus actual 1st parameter name of any post-hook callback (Adv7)
       for (const p of params) {
         if (p && p.type === "Identifier" && p.name === "retval") nextRaw.add("retval");
       }
@@ -1763,8 +1903,7 @@ function auditAst(fileLabel, text, lines) {
       const line = node.loc ? node.loc.start.line : 1;
       const trimmed = (lines[line - 1] || "").trim();
 
-      // Rule 1 (Adv8): sdk.hook(...) in ANY value-consuming expression position (i.e. parent !== CallStatement)
-      if (isSdkMember(node.base, "hook") && (!parent || parent.type !== "CallStatement")) {
+      if (isSdkMember(node.base, "hook", aliasEnvByNode) && (!parent || parent.type !== "CallStatement")) {
         issues.push({
           file: fileLabel,
           line,
@@ -1773,7 +1912,6 @@ function auditAst(fileLabel, text, lines) {
         });
       }
 
-      // Rule 1: hook_ok(...)
       if (node.base && node.base.type === "Identifier" && node.base.name === "hook_ok") {
         issues.push({
           file: fileLabel,
@@ -1783,45 +1921,38 @@ function auditAst(fileLabel, text, lines) {
         });
       }
 
-      // Rule 2: single-overload get_method("makeQuestList_Normal")
-      if (
-        node.base &&
-        node.base.type === "MemberExpression" &&
-        node.base.identifier &&
-        node.base.identifier.name === "get_method" &&
-        Array.isArray(node.arguments) &&
-        node.arguments.length >= 1 &&
-        getStringLiteralValue(node.arguments[0]) === "makeQuestList_Normal"
-      ) {
-        issues.push({
-          file: fileLabel,
-          line,
-          rule: "SINGLE_OVERLOAD_MAKE_QUEST_LIST",
-          detail: `makeQuestList_Normal has 2 overloads; iterate get_methods() instead of get_method(): ${trimmed}`,
-        });
+      const baseMem = getMemberAccess(node.base);
+      if (baseMem && baseMem.name === "get_method" && Array.isArray(node.arguments) && node.arguments.length >= 1) {
+        const methodArg =
+          baseMem.indexer === ":"
+            ? getConstStringValue(node.arguments[0])
+            : (getConstStringValue(node.arguments[0]) ?? (node.arguments.length >= 2 ? getConstStringValue(node.arguments[1]) : null));
+        if (methodArg === "makeQuestList_Normal") {
+          issues.push({
+            file: fileLabel,
+            line,
+            rule: "SINGLE_OVERLOAD_MAKE_QUEST_LIST",
+            detail: `makeQuestList_Normal has 2 overloads; iterate get_methods() instead of get_method(): ${trimmed}`,
+          });
+        }
       }
 
-      // Rule 3 (Adv7): post-hook calling :call/:get_field directly on raw post-hook parameter (any name)
       if (
-        node.base &&
-        node.base.type === "MemberExpression" &&
-        node.base.indexer === ":" &&
-        node.base.base &&
-        node.base.base.type === "Identifier" &&
-        nextRaw.has(node.base.base.name) &&
-        node.base.identifier &&
-        RAW_RETVAL_METHODS.has(node.base.identifier.name)
+        baseMem &&
+        baseMem.base &&
+        baseMem.base.type === "Identifier" &&
+        nextRaw.has(baseMem.base.name) &&
+        RAW_RETVAL_METHODS.has(baseMem.name)
       ) {
         issues.push({
           file: fileLabel,
           line,
           rule: "RAW_RETVAL_DEREF",
-          detail: `post-hook '${node.base.base.name}' is a raw pointer (void*); wrap with sdk.to_managed_object(${node.base.base.name}) first: ${trimmed}`,
+          detail: `post-hook '${baseMem.base.name}' is a raw pointer (void*); wrap with sdk.to_managed_object(${baseMem.base.name}) first: ${trimmed}`,
         });
       }
 
-      // Rule 4: unbound / bare / weakly-chained allocation
-      const allocKind = getAllocKind(node);
+      const allocKind = getAllocKind(node, aliasEnvByNode);
       if (allocKind && !handledAllocNodes.has(node)) {
         issues.push({
           file: fileLabel,
@@ -1852,7 +1983,7 @@ function auditAst(fileLabel, text, lines) {
 }
 
 export function auditText(fileLabel, text) {
-  const lines = text.split(/\r?\n/);
+  const lines = String(text ?? "").split(/\r?\n/);
   try {
     return auditAst(fileLabel, text, lines);
   } catch (e) {
@@ -1860,7 +1991,7 @@ export function auditText(fileLabel, text) {
       file: fileLabel,
       line: e.line || 1,
       rule: "LUA_SYNTAX_ERROR",
-      detail: `lua53-ast Lua 5.3 parse failed: ${e.message}`,
+      detail: `Lua 5.3 AST parse failed: ${e.message}`,
     }];
   }
 }
@@ -1880,7 +2011,7 @@ export function collectLuaFiles(target, out = []) {
   return out;
 }
 
-export function runSelftest() {
+export function runSelftest({ silent = false } = {}) {
   const failures = [];
   let passed = 0;
   const expectRule = (label, src, rule) => {
@@ -1927,7 +2058,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // M4 silent unpinned `or s` fallback after :add_ref_permanent()
   expectRule("<bad-m4-or-s>", [
     'local function to_managed(v)',
     '  local s = safe(function() return sdk.create_managed_string(v) end)',
@@ -1936,7 +2066,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // Goldfish R1 M5 Bypass #1a: inline `(false and s:add_ref_permanent()) or s:add_ref()`
   expectRule("<bad-m5-bypass1a-inline-or-addref>", [
     'local function mk(x)',
     '  local s = sdk.create_managed_string(x)',
@@ -1945,7 +2074,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // Goldfish R1 M5 Bypass #1b: multiline `elseif ... ms:add_ref()` fallback
   expectRule("<bad-m5-bypass1b-elseif-addref>", [
     'local function mk(x)',
     '  local ms = safe(function() return sdk.create_managed_string(x) end)',
@@ -1959,7 +2087,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // Goldfish R1 M5 Bypass #2: unrelated variable `other:add_ref_permanent()` laundering `s`
   expectRule("<bad-m5-bypass2-unrelated-var>", [
     'local function mk(x, unrelated_obj)',
     '  local s = sdk.create_managed_string(x)',
@@ -1968,7 +2095,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // Goldfish R1 M5 Bypass #3a: create_managed_array / create_instance without :add_ref_permanent()
   expectRule("<bad-m5-bypass3a-create-instance>", [
     'local function mk_prefab()',
     '  local instance = sdk.create_instance("via.Prefab")',
@@ -1984,7 +2110,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_ALLOC_NO_PERM_REF");
 
-  // Goldfish R1 M5 Bypass #3b / Rule 5: direct lazy sdk.create_managed_string inside sdk.hook callback
   expectRule("<bad-m5-bypass3b-hook-lazy-alloc>", [
     'sdk.hook(m, function(args)',
     '  local s = sdk.create_managed_string("Dreadqueen"):add_ref_permanent()',
@@ -2000,11 +2125,7 @@ export function runSelftest() {
     'pcall(sdk.hook, m, pre_cb, function(r) return r end)',
   ].join("\n"), "HOOK_LAZY_MANAGED_STRING");
 
-  // -------------------------------------------------------------------------
-  // Goldfish R2 Adversarial Suite (Adv1..Adv9 + Positive/Negative Controls)
-  // -------------------------------------------------------------------------
-
-  // Adv1: hook wrapper `install(m, pre, post)` -> `pre_cb` -> `lazy_helper` -> `sdk.create_managed_string`
+  // R2 Adversarial Suite (Adv1..Adv9)
   expectRule("<bad-r2-adv1-wrapper-callgraph-closure>", [
     'local function lazy_helper(k)',
     '  local s = safe(function() return sdk.create_managed_string(k) end)',
@@ -2029,7 +2150,6 @@ export function runSelftest() {
     'hook_method(m, pre_cb, function(r) return r end)',
   ].join("\n"), "HOOK_LAZY_MANAGED_STRING");
 
-  // Adv2: direct sdk.hook calling local helper allocating managed string (including safe(sdk.create_managed_string, ...))
   expectRule("<bad-r2-adv2-direct-hook-helper>", [
     'local function get_name(id)',
     '  local s = sdk.create_managed_string("em" .. tostring(id)):add_ref_permanent()',
@@ -2045,7 +2165,6 @@ export function runSelftest() {
     'end, function(r) return r end)',
   ].join("\n"), "HOOK_LAZY_MANAGED_STRING");
 
-  // Rule 5 clean negative control: main-thread re.on_frame prewarm + zero-alloc O(1) hook lookup
   expectClean("<good-r2-rule5-mainthread-prewarm>", [
     'local CACHE = {}',
     'local function prewarm()',
@@ -2063,7 +2182,6 @@ export function runSelftest() {
     'install(m, function(args) return lookup(769) end, function(r) return r end)',
   ].join("\n"));
 
-  // Adv3: two-line silent unpinned fallback `local pinned = safe(...); return pinned or s`
   expectRule("<bad-r2-adv3-twoline-pinned-or-s>", [
     'local function mk(x)',
     '  local s = safe(function() return sdk.create_managed_string(x) end)',
@@ -2093,7 +2211,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // Adv4: discarded safe() return value followed by `return s` or table cache write
   expectRule("<bad-r2-adv4-discarded-safe-return-s>", [
     'local function mk(x)',
     '  local s = sdk.create_managed_string(x)',
@@ -2111,7 +2228,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // Adv5: constant-folded always-false conditions (`1 == 2`, `0 ~= 0`, `not true`)
   expectRule("<bad-r2-adv5a-const-1-eq-2>", [
     'local function mk(x)',
     '  local s = sdk.create_managed_string(x)',
@@ -2136,7 +2252,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // Adv6: uncalled nested closure containing `s:add_ref_permanent()`
   expectRule("<bad-r2-adv6-uncalled-nested-closure>", [
     'local function mk(x)',
     '  local s = sdk.create_managed_string(x)',
@@ -2153,7 +2268,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // Adv7: post-hook raw deref with non-`retval` 1st parameter name (direct & via wrapper)
   expectRule("<bad-r2-adv7a-post-param-r>", [
     'sdk.hook(m, function(args) end, function(r) r:call("Add", 1); return r end)',
   ].join("\n"), "RAW_RETVAL_DEREF");
@@ -2173,7 +2287,6 @@ export function runSelftest() {
     'end)',
   ].join("\n"));
 
-  // Adv8: `sdk.hook(...)` in non-statement expression positions (if/while/binary/logical/return)
   expectRule("<bad-r2-adv8a-if-sdk-hook>", [
     'if sdk.hook(m, function(args) end, function(r) return r end) then end',
   ].join("\n"), "SDK_HOOK_RETVAL_CHECK");
@@ -2197,7 +2310,6 @@ export function runSelftest() {
     'local ok = pcall(sdk.hook, m, function(args) end, function(r) return r end)',
   ].join("\n"));
 
-  // Adv9: valid `:add_ref_permanent()` with outer guard `sdk and sdk.create_instance and safe(...) or nil` (must PASS)
   expectClean("<good-r2-adv9-guarded-create-instance>", [
     'local function mk()',
     '  local setup = sdk and sdk.create_instance and safe(function()',
@@ -2212,7 +2324,6 @@ export function runSelftest() {
     'end',
   ].join("\n"));
 
-  // Goldfish R1 M5 False-positive trap #1: multiline nil-check before pin
   expectClean("<good-m5-fp1-multiline-nil-check>", [
     'local function mk(x)',
     '  local s = sdk.create_managed_string(x)',
@@ -2229,13 +2340,11 @@ export function runSelftest() {
     'end',
   ].join("\n"));
 
-  // Goldfish R1 M5 False-positive trap #2: string literal mentioning create_managed_string + long string [[a -- b]]
   expectClean("<good-m5-fp2-strings-and-longstring>", [
     'log("never call sdk.create_managed_string(x) inside a hook")',
     'local s = sdk.create_managed_string([[a -- b]]):add_ref_permanent()',
   ].join("\n"));
 
-  // Comprehensive good sample covering all 5 rules
   expectClean("<good-all>", [
     'for _, m in ipairs(td:get_methods()) do',
     '  if m:get_name() == "makeQuestList_Normal" then',
@@ -2259,11 +2368,7 @@ export function runSelftest() {
     'end',
   ].join("\n"));
 
-  // -------------------------------------------------------------------------
-  // Goldfish R3 Adversarial Suite (R3_Adv1..R3_Adv12)
-  // -------------------------------------------------------------------------
-
-  // R3_Adv1: deferred sdk.hook installed inside re.on_frame creating managed string (Rule 5)
+  // R3 Adversarial Suite (R3_Adv1..R3_Adv12)
   expectRule("<bad-r3-adv1-deferred-hook-in-on-frame-rule5>", [
     'local hooked = false',
     're.on_frame(function()',
@@ -2276,7 +2381,6 @@ export function runSelftest() {
     'end)',
   ].join("\n"), "HOOK_LAZY_MANAGED_STRING");
 
-  // R3_Adv2: deferred sdk.hook installed inside re.on_frame with raw post-hook param deref (Rule 3)
   expectRule("<bad-r3-adv2-deferred-hook-in-on-frame-rule3>", [
     're.on_frame(function()',
     '  sdk.hook(m, function(args) end, function(r)',
@@ -2286,7 +2390,6 @@ export function runSelftest() {
     'end)',
   ].join("\n"), "RAW_RETVAL_DEREF");
 
-  // R3_Adv3: hook wrapper using locally bound `local wrap_pre = function(...)` (Rule 5)
   expectRule("<bad-r3-adv3-local-wrap-pre-rule5>", [
     'local function lazy_mk(x) return sdk.create_managed_string(x):add_ref_permanent() end',
     'local function install(m, pre, post)',
@@ -2297,7 +2400,6 @@ export function runSelftest() {
     'install(m, function(args) lazy_mk("x") end, function(r) return r end)',
   ].join("\n"), "HOOK_LAZY_MANAGED_STRING");
 
-  // R3_Adv4: hook wrapper using locally bound `local wrap_post = function(...)` (Rule 3)
   expectRule("<bad-r3-adv4-local-wrap-post-rule3>", [
     'local function install(m, pre, post)',
     '  local wrap_pre = function(a) pcall(pre, a) end',
@@ -2307,14 +2409,12 @@ export function runSelftest() {
     'install(m, function(a) end, function(list) list:call("Add", 1); return list end)',
   ].join("\n"), "RAW_RETVAL_DEREF");
 
-  // R3_Adv5: IIFE inside hook callback allocating managed string (Rule 5)
   expectRule("<bad-r3-adv5-hook-iife-rule5>", [
     'sdk.hook(m, function(args)',
     '  return (function() return sdk.create_managed_string("iife"):add_ref_permanent() end)()',
     'end, function(r) return r end)',
   ].join("\n"), "HOOK_LAZY_MANAGED_STRING");
 
-  // R3_Adv6: custom higher-order wrapper `try_run(fn)` invoked from hook callback (Rule 5)
   expectRule("<bad-r3-adv6-custom-try-run-rule5>", [
     'local function try_run(fn) return pcall(fn) end',
     'sdk.hook(m, function(args)',
@@ -2322,14 +2422,12 @@ export function runSelftest() {
     'end, function(r) return r end)',
   ].join("\n"), "HOOK_LAZY_MANAGED_STRING");
 
-  // R3_Adv7: local function alias `local fn_alias = lazy_helper` called from hook (Rule 5)
   expectRule("<bad-r3-adv7-fn-alias-rule5>", [
     'local function lazy_helper(x) return sdk.create_managed_string(x):add_ref_permanent() end',
     'local fn_alias = lazy_helper',
     'sdk.hook(m, function(args) return fn_alias("x") end, function(r) return r end)',
   ].join("\n"), "HOOK_LAZY_MANAGED_STRING");
 
-  // R3_Adv8: variable alias `local raw = s; local pinned = safe(...); return pinned or raw` (Rule 4)
   expectRule("<bad-r3-adv8-var-alias-or-raw>", [
     'local function mk(x)',
     '  local s = safe(function() return sdk.create_managed_string(x) end)',
@@ -2340,7 +2438,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // R3_Adv9: pinned exists, but unpinned `s` is passed to `obj:set_field(..., s)` / `sdk.to_ptr(s)` (Rule 4)
   expectRule("<bad-r3-adv9a-unpinned-set-field-arg>", [
     'local function apply(obj, x)',
     '  local s = safe(function() return sdk.create_managed_string(x) end)',
@@ -2384,7 +2481,6 @@ export function runSelftest() {
     'end',
   ].join("\n"));
 
-  // R3_Adv10: same safe() closure has both `return s:add_ref_permanent()` and unpinned `return s` branch (Rule 4)
   expectRule("<bad-r3-adv10-branch-return-unpinned-s>", [
     'local function mk(x, cond)',
     '  local s = safe(function() return sdk.create_managed_string(x) end)',
@@ -2397,7 +2493,6 @@ export function runSelftest() {
     'end',
   ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
 
-  // R3_Adv11: valid multi-line `safe(function() local t = tostring(x); return sdk.create_managed_string(t) end)` + strict pin (must PASS)
   expectClean("<good-r3-adv11-multiline-safe-alloc>", [
     'local function mk(x)',
     '  local s = safe(function()',
@@ -2411,7 +2506,6 @@ export function runSelftest() {
     'end',
   ].join("\n"));
 
-  // R3_Adv12: valid post-hook reassignment `r = sdk.to_managed_object(r); if r then r:call("Add", 1) end` (must PASS)
   expectClean("<good-r3-adv12-post-hook-reassigned-to-managed>", [
     'sdk.hook(m, function(args) end, function(r)',
     '  r = sdk.to_managed_object(r)',
@@ -2420,40 +2514,97 @@ export function runSelftest() {
     'end)',
   ].join("\n"));
 
+  // Forward-referenced local function call graph + syntax-error fail-closed controls
+  expectRule("<bad-forward-ref-local-fn-rule5>", [
+    'local late_helper',
+    'local function pre_cb(args) return late_helper("fwd") end',
+    'sdk.hook(m, pre_cb, function(r) return r end)',
+    'late_helper = function(x) return sdk.create_managed_string(x):add_ref_permanent() end',
+  ].join("\n"), "HOOK_LAZY_MANAGED_STRING");
+
+  expectRule("<bad-upval-global-assign-unpinned>", [
+    'local G_CACHE = nil',
+    'local function mk(x)',
+    '  local s = safe(function() return sdk.create_managed_string(x) end)',
+    '  if s == nil then return nil end',
+    '  local pinned = safe(function() return s:add_ref_permanent() end)',
+    '  G_CACHE = s',
+    '  return pinned',
+    'end',
+  ].join("\n"), "MANAGED_STRING_NO_PERM_REF");
+
+  expectRule("<bad-syntax-error-fail-closed>", 'local function broken(', "LUA_SYNTAX_ERROR");
+
+  // v1.3.1 Adversarial Suite: strict Lua 5.3 short-string escapes + SDK alias/bracket indexing + lexical shadowing
+  expectRule("<bad-v131-invalid-short-escape>", 'local s = "\\q"', "LUA_SYNTAX_ERROR");
+  expectRule("<bad-v131-decimal-escape-overflow>", 'local s = "\\256"', "LUA_SYNTAX_ERROR");
+  expectClean("<good-v131-valid-lua53-escapes>", 'local s = "\\a\\b\\f\\n\\r\\t\\v\\\\\\"\\\'\\x41\\u{0041}\\065\\z   ok"');
+
+  expectRule("<bad-v131-hook-alias-raw-retval>", 'local h = sdk.hook; h(m, nil, function(r) r:get_field("a") end)', "RAW_RETVAL_DEREF");
+  expectRule("<bad-v131-hook-alias-retval-check>", 'local h = sdk.hook; local ok = h(m, function() end)', "SDK_HOOK_RETVAL_CHECK");
+  expectRule("<bad-v131-hook-alias-lazy-string>", 'local h = sdk.hook; h(m, function() return sdk.create_managed_string("x"):add_ref_permanent() end)', "HOOK_LAZY_MANAGED_STRING");
+  expectRule("<bad-v131-bracket-hook-and-alloc-lazy>", 'local h = sdk["hook"]; h(m, function() local cms = sdk["create_managed_string"]; return cms("x"):add_ref_permanent() end)', "HOOK_LAZY_MANAGED_STRING");
+  expectRule("<bad-v131-sdk-table-alias-hook-check>", 'local sd = sdk; local h = sd["hook"]; local ok = h(m, function() end)', "SDK_HOOK_RETVAL_CHECK");
+  expectRule("<bad-v131-bracket-create-managed-string>", 'sdk["create_managed_string"]("z")', "MANAGED_STRING_NO_PERM_REF");
+  expectRule("<bad-v131-sdk-table-alias-alloc>", 'local sd = sdk; sd.create_managed_string("q")', "MANAGED_STRING_NO_PERM_REF");
+  expectRule("<bad-v131-alloc-fn-alias>", 'local cms = sdk.create_managed_string; cms("q")', "MANAGED_STRING_NO_PERM_REF");
+  expectRule("<bad-v131-bracket-get-method-2arg>", 't["get_method"](t, "makeQuestList_Normal")', "SINGLE_OVERLOAD_MAKE_QUEST_LIST");
+  expectRule("<bad-v131-dot-get-method-2arg>", 't.get_method(t, "makeQuestList_Normal")', "SINGLE_OVERLOAD_MAKE_QUEST_LIST");
+  expectRule("<bad-v131-bracket-get-method-1arg>", 't["get_method"]("makeQuestList_Normal")', "SINGLE_OVERLOAD_MAKE_QUEST_LIST");
+  expectClean("<good-v131-bracket-get-methods-neg>", 't["get_methods"](t, "makeQuestList_Normal")');
+  expectClean("<good-v131-shadowed-sdk-local-neg>", 'local sdk = { create_managed_string = function(x) return x end }; local s = sdk.create_managed_string("ok")');
+  expectClean("<good-v131-shadowed-hook-param-neg>", 'local h = sdk.hook; local function f(h) local ok = h(m, function() end); return ok end');
+
   if (failures.length > 0) {
-    console.error(`SELFTEST FAIL (${failures.length} failure(s), ${passed} passed, engine=lua53-ast):`);
-    for (const f of failures) console.error("  - " + f);
-    process.exit(1);
+    if (!silent) {
+      console.error(`SELFTEST FAIL (${failures.length} failure(s), ${passed} passed, engine=lua53-ast):`);
+      for (const f of failures) console.error("  - " + f);
+    }
+    throw new Error(`audit-lua-hooks selftest failed (${failures.length} failure(s)): ${failures[0]}`);
   }
-  console.log(`SELFTEST PASS: ${passed}/${passed} checks, engine=lua53-ast, all 5 rules + R1 M4/M5 + R2 Adv1..Adv9 + R3 Adv1..Adv12 verified`);
+  if (!silent) {
+    console.log(`SELFTEST PASS: ${passed}/${passed} checks, engine=lua53-ast, all 5 rules + forward refs + R1/R2/R3 adversarial suite verified`);
+  }
+  return { ok: true, passed, failed: 0, engine: "lua53-ast" };
 }
 
-function main() {
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
   const args = process.argv.slice(2);
-  if (args.length === 0) {
-    console.error("Usage: audit-lua-hooks.mjs --selftest | <file-or-dir> [...]");
-    process.exit(2);
+  if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
+    const out = args.length === 0 ? console.error : console.log;
+    out("Usage: audit-lua-hooks.mjs --selftest | <file-or-dir> [...]");
+    process.exit(args.length === 0 ? 2 : 0);
   }
   if (args.includes("--selftest")) {
-    runSelftest();
-    return;
-  }
-  const files = [];
-  for (const a of args) collectLuaFiles(a, files);
-  const allIssues = [];
-  for (const f of files) {
-    allIssues.push(...auditText(f, fs.readFileSync(f, "utf8")));
-  }
-  if (allIssues.length > 0) {
-    for (const iss of allIssues) {
-      console.error(`FAIL [${iss.rule}] ${iss.file}:${iss.line} - ${iss.detail}`);
+    try {
+      runSelftest();
+    } catch {
+      process.exit(1);
     }
-    console.error(`AUDIT FAILED: ${allIssues.length} issue(s) across ${files.length} file(s)`);
-    process.exit(1);
+  } else {
+    const files = [];
+    try {
+      for (const a of args) collectLuaFiles(a, files);
+    } catch (e) {
+      console.error(`AUDIT ERROR: ${e.message}`);
+      process.exit(2);
+    }
+    if (files.length === 0) {
+      console.error("AUDIT FAILED: 0 Lua file(s) found in target path(s)");
+      process.exit(2);
+    }
+    const allIssues = [];
+    for (const f of files) {
+      allIssues.push(...auditText(f, fs.readFileSync(f, "utf8")));
+    }
+    if (allIssues.length > 0) {
+      for (const iss of allIssues) {
+        console.error(`FAIL [${iss.rule}] ${iss.file}:${iss.line} - ${iss.detail}`);
+      }
+      console.error(`AUDIT FAILED: ${allIssues.length} issue(s) across ${files.length} file(s)`);
+      process.exit(1);
+    }
+    console.log(`AUDIT PASS: 0 issues across ${files.length} Lua file(s) (engine=lua53-ast)`);
   }
-  console.log(`AUDIT PASS: 0 issues across ${files.length} Lua file(s) (engine=lua53-ast)`);
-}
-
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main();
 }
